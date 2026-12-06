@@ -122,6 +122,17 @@ fn parse_line(line: &str, job: &mut Job) -> Result<(), String> {
             if name.is_empty() {
                 return Err("the part needs a name".to_string());
             }
+            // With the name left out, the length would be taken for the name
+            // and every later field for the one before it. A real name is
+            // never just a number, so that is how to tell.
+            if name
+                .chars()
+                .all(|letter| letter.is_ascii_digit() || letter == '.')
+            {
+                return Err(format!(
+                    "the part's name is missing: `{name}` is a number; write a part like `part, Shelf, 560, 400, 2`"
+                ));
+            }
             let options = read_options(options)?;
             if options.buy {
                 return Err("only a sheet can say `buy`".to_string());
@@ -307,6 +318,14 @@ mod tests {
     }
 
     #[test]
+    fn a_name_may_contain_numbers_as_long_as_it_is_not_only_a_number() {
+        let job = parse("sheet, 2440, 1220\npart, Shelf 2, 560, 400\npart, 2nd shelf, 560, 400\npart, No. 3, 560, 400")
+            .unwrap();
+        let names: Vec<&str> = job.parts.iter().map(|part| part.name.as_str()).collect();
+        assert_eq!(names, ["Shelf 2", "2nd shelf", "No. 3"]);
+    }
+
+    #[test]
     fn kerf_is_three_unless_the_file_says_otherwise() {
         let job = parse("sheet, 2440, 1220\npart, Shelf, 560, 400").unwrap();
         assert_eq!(job.kerf, 3);
@@ -378,6 +397,18 @@ mod tests {
                 "line 3: give either how many you have or `buy`, not both",
             ),
             ("part, , 560, 400", "line 3: the part needs a name"),
+            (
+                "part, 720, 560, 2",
+                "line 3: the part's name is missing: `720` is a number; write a part like `part, Shelf, 560, 400, 2`",
+            ),
+            (
+                "part, 720, 560, 18mm, grain",
+                "line 3: the part's name is missing: `720` is a number; write a part like `part, Shelf, 560, 400, 2`",
+            ),
+            (
+                "part, 720.5, 560, 2",
+                "line 3: the part's name is missing: `720.5` is a number; write a part like `part, Shelf, 560, 400, 2`",
+            ),
             (
                 "sheet 2440 1220",
                 "line 3: expected `kerf`, `sheet` or `part` before the first comma, but found `sheet 2440 1220`",
