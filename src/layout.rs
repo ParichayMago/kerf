@@ -14,8 +14,14 @@
 //!
 //! There are many reasonable ways to choose the order of the parts, which
 //! free rectangle to use and which of the two cuts to make first. No single
-//! choice is best for every job, so `best_layout` tries every combination
-//! and keeps the layout that needs the fewest sheets bought and wastes least.
+//! choice is best for every job, so `best_layout` works in two steps:
+//!
+//! - First it tries every combination of a few tidy rules, called
+//!   strategies, and keeps the layout that needs the fewest sheets bought
+//!   and wastes least.
+//! - Then it improves on that by trial and error: thousands of small random
+//!   changes to the order of the parts and the way they are cut free, each
+//!   one kept only if the layout gets no worse. See `improve`.
 
 use crate::input::{Job, Supply};
 
@@ -142,6 +148,21 @@ impl Layout {
         self.unplaced.iter().map(Piece::area).sum()
     }
 
+    /// The area of the pieces on whichever sheet has the least on it.
+    fn emptiest_sheet(&self) -> u64 {
+        self.sheets
+            .iter()
+            .map(|sheet| {
+                sheet
+                    .placed
+                    .iter()
+                    .map(|placed| placed.piece.area())
+                    .sum::<u64>()
+            })
+            .min()
+            .unwrap_or(0)
+    }
+
     /// The biggest single offcut on any sheet, if there is one.
     pub fn largest_offcut(&self) -> Option<Rect> {
         self.sheets
@@ -165,14 +186,20 @@ impl Layout {
         if self.sheet_area() != other.sheet_area() {
             return self.sheet_area() < other.sheet_area();
         }
+        // Then: put as little as possible on the emptiest sheet. That leaves
+        // the most untouched sheet for another day, and a sheet with next to
+        // nothing on it is close to not being needed at all.
+        if self.emptiest_sheet() != other.emptiest_sheet() {
+            return self.emptiest_sheet() < other.emptiest_sheet();
+        }
         // Then: one big offcut is more useful than several small ones.
         let largest = |layout: &Layout| layout.largest_offcut().map_or(0, |offcut| offcut.area());
         largest(self) > largest(other)
     }
 }
 
-/// Counts repeated labels, keeping them in the order they first appear:
-/// `["Side", "Shelf", "Side"]` becomes `[(2, "Side"), (1, "Shelf")]`.
+/// Counts repeated labels and lists them in alphabetical order:
+/// `["Side", "Shelf", "Side"]` becomes `[(1, "Shelf"), (2, "Side")]`.
 pub fn tally(labels: impl Iterator<Item = String>) -> Vec<(usize, String)> {
     let mut counts: Vec<(usize, String)> = Vec::new();
     for label in labels {
@@ -181,6 +208,7 @@ pub fn tally(labels: impl Iterator<Item = String>) -> Vec<(usize, String)> {
             None => counts.push((1, label)),
         }
     }
+    counts.sort_by(|a, b| a.1.cmp(&b.1));
     counts
 }
 
@@ -220,6 +248,13 @@ enum CutRule {
     /// Give the corner to whichever leftover is on the side with less room.
     FavourSmallGap,
 }
+
+const CUT_RULES: [CutRule; 4] = [
+    CutRule::DownFirst,
+    CutRule::AlongFirst,
+    CutRule::FavourBigGap,
+    CutRule::FavourSmallGap,
+];
 
 /// Which sheet to start on when a new one is needed.
 #[derive(Clone, Copy, Debug)]
@@ -263,7 +298,7 @@ struct Spot {
     turned: bool,
 }
 
-/// Tries every strategy and returns the best layout found.
+/// Finds the best layout it can for a job.
 pub fn best_layout(job: &Job) -> Layout {
     // Write out every single piece and every single sheet.
     let mut pieces = Vec::new();
@@ -294,27 +329,116 @@ pub fn best_layout(job: &Job) -> Layout {
         }
     }
 
-    let mut best: Option<Layout> = None;
+    // Step one: try every strategy and keep the best.
+    let (plan, layout) = best_strategy(&pieces, &stock, job.kerf);
+
+    // Step two: improve on that by trial and error.
+    improve(plan, layout, job.kerf)
+}
+
+/// Tries every strategy. Returns the best layout together with the plan that
+/// produced it, so that `improve` can carry on from there.
+fn best_strategy(pieces: &[Piece], stock: &[StockSheet], kerf: u32) -> (Plan, Layout) {
+    let mut best: Option<(Plan, Layout)> = None;
     for strategy in all_strategies() {
-        let layout = pack(&pieces, &stock, job.kerf, strategy);
+        let plan = Plan::new(pieces, stock, strategy);
+        let layout = pack(&plan, kerf);
         let improved = match &best {
-            Some(best_so_far) => layout.is_better_than(best_so_far),
+            Some((_, best_so_far)) => layout.is_better_than(best_so_far),
             None => true,
         };
         if improved {
-            best = Some(layout);
+            best = Some((plan, layout));
         }
     }
     best.expect("there is at least one strategy")
 }
 
+/// How many changes `improve` tries on a job of ordinary size.
+const IMPROVEMENT_TRIES: usize = 50_000;
+
+/// Laying out a job once takes time that grows with the square of the number
+/// of pieces. Jobs with more than about 140 pieces get fewer tries, so that
+/// tries × pieces × pieces stays under this limit and the wait under a few
+/// seconds.
+const IMPROVEMENT_WORK: usize = 1_000_000_000;
+
+/// Improves a layout by trial and error.
+///
+/// The strategies are tidy: they place the pieces in a fixed order, such as
+/// largest first, and cut every piece free the same way. The best layout is
+/// rarely that tidy. Often a whole sheet could be saved if only two pieces
+/// went in the other way round, or one piece were cut free differently.
+///
+/// So this makes one small change to the plan, chosen at random: it either
+/// swaps two pieces in the order or gives one piece a different cut rule.
+/// Then it lays everything out again. If the result is worse, the change is
+/// undone; otherwise it stays and the next change builds on it. Changes that
+/// make no difference stay too, because several of them together can open
+/// the way to a real improvement.
+fn improve(mut plan: Plan, mut best: Layout, kerf: u32) -> Layout {
+    let mut random = Random::new();
+    let pieces = plan.steps.len();
+    let tries = IMPROVEMENT_TRIES.min(IMPROVEMENT_WORK / (pieces * pieces));
+
+    for _ in 0..tries {
+        let first = random.below(plan.steps.len());
+        let second = random.below(plan.steps.len());
+        let swapping = random.below(2) == 0;
+        let old_rule = plan.steps[first].cut_rule;
+
+        if swapping {
+            plan.steps.swap(first, second);
+        } else {
+            plan.steps[first].cut_rule = CUT_RULES[random.below(CUT_RULES.len())];
+        }
+
+        let layout = pack(&plan, kerf);
+        if best.is_better_than(&layout) {
+            // Worse than before: undo the change.
+            if swapping {
+                plan.steps.swap(first, second);
+            } else {
+                plan.steps[first].cut_rule = old_rule;
+            }
+        } else {
+            best = layout;
+        }
+    }
+    best
+}
+
+/// A small random number generator of a kind called "xorshift": each number
+/// is made by scrambling the bits of the one before. It starts from the same
+/// number every time, so the same job always gives the same layout.
+struct Random {
+    state: u64,
+}
+
+impl Random {
+    fn new() -> Random {
+        Random {
+            state: 0x9E37_79B9_7F4A_7C15,
+        }
+    }
+
+    /// A number from 0 up to, but not including, `limit`.
+    fn below(&mut self, limit: usize) -> usize {
+        self.state ^= self.state << 13;
+        self.state ^= self.state >> 7;
+        self.state ^= self.state << 17;
+        // The high bits are the best scrambled, so use those.
+        (self.state >> 32) as usize % limit
+    }
+}
+
 fn all_strategies() -> Vec<Strategy> {
-    use {CutRule::*, FitRule::*, PieceOrder::*, SheetOrder::*};
+    use {FitRule::*, PieceOrder::*, SheetOrder::*};
 
     let mut strategies = Vec::new();
     for piece_order in [LargestArea, LongestSide, WidestShortSide, LongestOutline] {
         for fit_rule in [Area, SmallGap, LargeGap] {
-            for cut_rule in [DownFirst, AlongFirst, FavourBigGap, FavourSmallGap] {
+            for cut_rule in CUT_RULES {
                 for sheet_order in [LargestFirst, SmallestFirst] {
                     for own_sheets_first in [true, false] {
                         strategies.push(Strategy {
@@ -332,46 +456,89 @@ fn all_strategies() -> Vec<Strategy> {
     strategies
 }
 
-/// Builds one layout by following one strategy.
-fn pack(pieces: &[Piece], stock: &[StockSheet], kerf: u32, strategy: Strategy) -> Layout {
-    // Sort copies, so the caller's lists stay as they were for the next strategy.
-    // Comparing b with a (instead of a with b) sorts biggest first.
-    let mut pieces = pieces.to_vec();
-    pieces.sort_by(|a, b| {
-        let size = |piece: &Piece| -> u64 {
-            match strategy.piece_order {
-                PieceOrder::LargestArea => piece.area(),
-                PieceOrder::LongestSide => piece.length.max(piece.width) as u64,
-                PieceOrder::WidestShortSide => piece.length.min(piece.width) as u64,
-                PieceOrder::LongestOutline => piece.length as u64 + piece.width as u64,
-            }
-        };
-        size(b).cmp(&size(a))
-    });
+/// Everything `pack` needs to know to build one layout.
+#[derive(Clone, Debug)]
+struct Plan {
+    /// The pieces, in the order they will be placed.
+    steps: Vec<Step>,
+    /// The sheets, in the order they will be started.
+    stock: Vec<StockSheet>,
+    fit_rule: FitRule,
+}
 
-    let mut stock = stock.to_vec();
-    stock.sort_by(|a, b| {
-        let by_size = match strategy.sheet_order {
-            SheetOrder::LargestFirst => b.area().cmp(&a.area()),
-            SheetOrder::SmallestFirst => a.area().cmp(&b.area()),
-        };
-        // `false` sorts before `true`, so this puts your own sheets first.
-        let own_first = a.bought.cmp(&b.bought);
-        // `then` uses the second comparison only to settle ties in the first.
-        if strategy.own_sheets_first {
-            own_first.then(by_size)
-        } else {
-            by_size.then(own_first)
+/// One step of a plan: a piece to place, and which cut to make first when
+/// cutting it free.
+#[derive(Clone, Debug)]
+struct Step {
+    piece: Piece,
+    cut_rule: CutRule,
+}
+
+impl Plan {
+    /// Puts the pieces and the sheets in the order a strategy asks for.
+    fn new(pieces: &[Piece], stock: &[StockSheet], strategy: Strategy) -> Plan {
+        // Sort copies, so the caller's lists stay as they were for the next strategy.
+        // Comparing b with a (instead of a with b) sorts biggest first.
+        let mut pieces = pieces.to_vec();
+        pieces.sort_by(|a, b| {
+            let size = |piece: &Piece| -> u64 {
+                match strategy.piece_order {
+                    PieceOrder::LargestArea => piece.area(),
+                    PieceOrder::LongestSide => piece.length.max(piece.width) as u64,
+                    PieceOrder::WidestShortSide => piece.length.min(piece.width) as u64,
+                    PieceOrder::LongestOutline => piece.length as u64 + piece.width as u64,
+                }
+            };
+            size(b).cmp(&size(a))
+        });
+
+        let mut stock = stock.to_vec();
+        stock.sort_by(|a, b| {
+            let by_size = match strategy.sheet_order {
+                SheetOrder::LargestFirst => b.area().cmp(&a.area()),
+                SheetOrder::SmallestFirst => a.area().cmp(&b.area()),
+            };
+            // `false` sorts before `true`, so this puts your own sheets first.
+            let own_first = a.bought.cmp(&b.bought);
+            // `then` uses the second comparison only to settle ties in the first.
+            if strategy.own_sheets_first {
+                own_first.then(by_size)
+            } else {
+                by_size.then(own_first)
+            }
+        });
+
+        // A strategy uses the same cut rule for every piece.
+        let mut steps = Vec::new();
+        for piece in pieces {
+            steps.push(Step {
+                piece,
+                cut_rule: strategy.cut_rule,
+            });
         }
-    });
+        Plan {
+            steps,
+            stock,
+            fit_rule: strategy.fit_rule,
+        }
+    }
+}
+
+/// Builds one layout by following a plan: takes the pieces in the plan's
+/// order and gives each the snuggest place that is free.
+fn pack(plan: &Plan, kerf: u32) -> Layout {
+    // The sheets not started yet. This is a copy because sheets are taken
+    // off it as they are started, and the plan must stay as it is.
+    let mut stock = plan.stock.clone();
 
     let mut layout = Layout {
         sheets: Vec::new(),
         unplaced: Vec::new(),
     };
 
-    for piece in pieces {
-        let mut spot = find_best_spot(&layout.sheets, &piece, strategy.fit_rule);
+    for step in &plan.steps {
+        let piece = &step.piece;
+        let mut spot = find_best_spot(&layout.sheets, piece, plan.fit_rule);
 
         // No room on the sheets already started: start the next sheet that is
         // big enough, if there is one, and look again.
@@ -381,19 +548,19 @@ fn pack(pieces: &[Piece], stock: &[StockSheet], kerf: u32, strategy: Strategy) -
                 .position(|sheet| piece.fits_sheet(sheet.length, sheet.width));
             if let Some(index) = big_enough {
                 layout.sheets.push(SheetLayout::new(stock.remove(index)));
-                spot = find_best_spot(&layout.sheets, &piece, strategy.fit_rule);
+                spot = find_best_spot(&layout.sheets, piece, plan.fit_rule);
             }
         }
 
         match spot {
             Some(spot) => layout.sheets[spot.sheet].place(
-                piece,
+                piece.clone(),
                 spot.offcut,
                 spot.turned,
                 kerf,
-                strategy.cut_rule,
+                step.cut_rule,
             ),
-            None => layout.unplaced.push(piece),
+            None => layout.unplaced.push(piece.clone()),
         }
     }
     layout
@@ -824,11 +991,12 @@ mod tests {
     fn parts_that_do_not_fit_are_reported_and_the_rest_still_placed() {
         let layout =
             layout_for("sheet, 1000, 500\npart, Giant, 3000, 400\npart, Shelf, 600, 400, 2");
-        let unplaced: Vec<&str> = layout
+        let mut unplaced: Vec<&str> = layout
             .unplaced
             .iter()
             .map(|piece| piece.name.as_str())
             .collect();
+        unplaced.sort();
         assert_eq!(unplaced, ["Giant", "Shelf"]);
         assert_eq!(layout.sheets[0].placed.len(), 1);
         check(&layout, 3, 3);
@@ -843,25 +1011,44 @@ mod tests {
         check(&layout, job.kerf, 22);
     }
 
-    /// Every strategy, not only the winning one, must give a layout that can
-    /// really be sawn. The jobs are made up from a simple number generator so
-    /// the test covers many odd shapes yet runs the same way every time.
     #[test]
-    fn every_strategy_gives_a_layout_that_can_be_sawn() {
+    fn the_utility_room_job_fits_on_four_sheets() {
+        // The strategies on their own need a fifth sheet for two shelves.
+        // Trial and error finds room for them on the other four.
+        let job = input::parse(include_str!("../examples/utility-room.txt")).unwrap();
+        let layout = best_layout(&job);
+        assert!(layout.unplaced.is_empty());
+        assert_eq!(sheets_cut(&layout), [(2440, 1220, true); 4]);
+        check(&layout, job.kerf, 40);
+    }
+
+    #[test]
+    fn the_same_job_always_gives_the_same_layout() {
+        let job = input::parse(include_str!("../examples/utility-room.txt")).unwrap();
+        let first = format!("{:?}", best_layout(&job));
+        let second = format!("{:?}", best_layout(&job));
+        assert_eq!(first, second);
+    }
+
+    /// Makes up jobs from a simple number generator, so the tests below cover
+    /// many odd shapes yet run the same way every time. Returns the pieces,
+    /// the sheets and the kerf of each job.
+    fn made_up_jobs(count: usize) -> Vec<(Vec<Piece>, Vec<StockSheet>, u32)> {
         let mut seed: u32 = 12345;
         let mut random = |below: u32| {
             seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
             (seed >> 16) % below
         };
 
-        for _ in 0..40 {
+        let mut jobs = Vec::new();
+        for _ in 0..count {
             let kerf = random(6);
             let sheet = |length, width, bought| StockSheet {
                 length,
                 width,
                 bought,
             };
-            let stock = [
+            let stock = vec![
                 sheet(2440, 1220, false),
                 sheet(2440, 1220, true),
                 sheet(1200 + random(400), 500 + random(300), false),
@@ -874,11 +1061,31 @@ mod tests {
                     can_turn: random(2) == 0,
                 })
                 .collect();
+            jobs.push((pieces, stock, kerf));
+        }
+        jobs
+    }
 
+    /// Every strategy, not only the winning one, must give a layout that can
+    /// really be sawn.
+    #[test]
+    fn every_strategy_gives_a_layout_that_can_be_sawn() {
+        for (pieces, stock, kerf) in made_up_jobs(40) {
             for strategy in all_strategies() {
-                let layout = pack(&pieces, &stock, kerf, strategy);
+                let layout = pack(&Plan::new(&pieces, &stock, strategy), kerf);
                 check(&layout, kerf, pieces.len());
             }
+        }
+    }
+
+    #[test]
+    fn trial_and_error_never_makes_a_layout_worse_and_it_can_still_be_sawn() {
+        for (pieces, stock, kerf) in made_up_jobs(10) {
+            let (plan, before) = best_strategy(&pieces, &stock, kerf);
+            let after = improve(plan, before.clone(), kerf);
+
+            assert!(!before.is_better_than(&after));
+            check(&after, kerf, pieces.len());
         }
     }
 }

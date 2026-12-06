@@ -6,7 +6,8 @@ blade (the kerf) is counted for every cut.
 
 ## Using it
 
-Write the job in a text file (see [examples/cabinet.txt](examples/cabinet.txt)):
+Write the job in a text file (see [examples/cabinet.txt](examples/cabinet.txt)
+and [examples/utility-room.txt](examples/utility-room.txt)):
 
 ```text
 kerf, 3
@@ -68,6 +69,8 @@ sideways. If the pages come out upright, choose Landscape in the print dialog.
 `cargo test` runs the tests, which sit at the bottom of each file.
 
 The layout is a good one, not a guaranteed best one: finding the true minimum
-is too slow for more than a handful of parts, so the program tries 192
-sensible ways of placing the parts and keeps the best result. The same goes
-for the number of sheets to buy: it is what the best layout found needs.
+is too slow for more than a handful of parts. The program tries 192 sensible
+ways of placing the parts, keeps the best, and then tries up to 50,000 small
+random changes to it, keeping each one that does not make the layout worse.
+The same goes for the number of sheets to buy: it is what the best layout
+found needs. The same job file always gives the same layout.

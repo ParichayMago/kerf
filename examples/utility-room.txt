@@ -1,0 +1,17 @@
+# Utility room: three base cabinets and two wall cabinets.
+kerf, 3
+sheet, 2440, 1220, buy
+
+# Base cabinets
+part, Side,   720, 560, 6, grain
+part, Bottom, 464, 560, 3
+part, Rail,   464, 100, 6
+part, Shelf,  462, 540, 6
+part, Kick,  1500, 100
+
+# Wall cabinets
+part, Wall side,   900, 320, 4, grain
+part, Wall bottom, 764, 320, 2
+part, Wall top,    764, 320, 2
+part, Wall shelf,  762, 300, 6
+part, Door,        896, 397, 4, grain

@@ -534,7 +534,7 @@ mod tests {
         assert!(html.contains("<p>A summary line.</p>"));
         assert!(html.contains("<p class=\"warning\">NOT CUT: 1 × Thing.</p>"));
         assert!(html.contains(
-            "<p>Parts: 2 × Top &amp; &lt;bottom&gt; (400 × 300), 1 × Rail (400 × 100)</p>"
+            "<p>Parts: 1 × Rail (400 × 100), 2 × Top &amp; &lt;bottom&gt; (400 × 300)</p>"
         ));
         // The awkward name is escaped inside the drawing as well.
         assert!(!html.contains("<bottom>"));

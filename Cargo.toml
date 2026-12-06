@@ -6,3 +6,8 @@ description = "Works out how to cut plywood sheets into the parts you need"
 
 # No dependencies: everything here uses only Rust's standard library.
 [dependencies]
+
+# The search for a good layout is number crunching that runs about ten times
+# faster when optimised, so optimise the everyday `cargo run` build too.
+[profile.dev]
+opt-level = 2
