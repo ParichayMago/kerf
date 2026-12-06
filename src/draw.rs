@@ -3,13 +3,25 @@
 //! The drawings are SVG, a text format for pictures that browsers understand.
 //! Each drawing uses millimetres as its unit, so the numbers written into it
 //! are the same numbers the layout holds; the browser scales it to the page.
+//! When printed, every sheet gets a page of its own, turned sideways.
 
 use crate::layout::{Layout, Rect, SheetLayout, tally};
 
+/// The space a drawing gets when printed: the width of A4 paper turned
+/// sideways, inside 10 mm margins, and the height left over once the heading
+/// and the parts list have their room. The print rules in `STYLE` use the
+/// same margin and height.
+const PRINT_WIDTH: f64 = 277.0;
+const PRINT_HEIGHT: f64 = 145.0;
+
+/// How tall the part names should come out on that paper, in millimetres.
+/// Cut numbers are a little bigger still.
+const PRINT_TEXT: f64 = 4.0;
+
 const STYLE: &str = "
   body { font-family: sans-serif; color: #222; max-width: 1100px; margin: 2em auto; padding: 0 1em; }
-  section { break-inside: avoid; margin-top: 2em; }
-  svg { display: block; }
+  section { margin-top: 2em; }
+  svg { display: block; width: 100%; max-height: 90vh; }
   text { text-anchor: middle; }
   .warning { color: #b00020; font-weight: bold; }
   .sheet { fill: #cfcfcf; }
@@ -17,8 +29,17 @@ const STYLE: &str = "
   .offcut { fill: #fff; stroke: #999; stroke-width: 2; stroke-dasharray: 14 10; }
   .offcut-label { fill: #888; }
   .cut line { stroke: #c62828; }
-  .cut circle { fill: #fff; stroke: #c62828; stroke-width: 2; }
+  .cut circle { fill: #fff; stroke: #c62828; stroke-width: 3; }
   .cut text { fill: #c62828; font-weight: bold; }
+
+  @page { size: landscape; margin: 10mm; }
+  @media print {
+    body { max-width: none; margin: 0; padding: 0; }
+    section { break-before: page; margin-top: 0; }
+    h2 { margin-top: 0; }
+    svg { max-height: 145mm; }
+    .screen-only { display: none; }
+  }
 ";
 
 /// Builds the whole page.
@@ -39,17 +60,10 @@ pub fn page(layout: &Layout, summary: &[String]) -> String {
     }
     html.push_str(
         "<p>Sizes are in millimetres. The red lines are the saw cuts; make them in the numbered order. \
-         Dashed rectangles are offcuts.</p>\n",
+         Dashed rectangles are offcuts.</p>\n\
+         <p class=\"screen-only\">When printed, each sheet fills a page of its own, turned sideways. \
+         If the pages come out upright, choose Landscape in the print dialog.</p>\n",
     );
-
-    // Every drawing uses the same scale, so the longest sheet fills the page
-    // width and shorter sheets are drawn narrower.
-    let longest = layout
-        .sheets
-        .iter()
-        .map(|sheet| sheet.length)
-        .max()
-        .unwrap_or(1);
 
     for (index, sheet) in layout.sheets.iter().enumerate() {
         html.push_str(&format!(
@@ -59,7 +73,7 @@ pub fn page(layout: &Layout, summary: &[String]) -> String {
             sheet.width,
             if sheet.bought { " (to buy)" } else { "" },
         ));
-        html.push_str(&drawing(sheet, longest));
+        html.push_str(&drawing(sheet));
 
         let parts: Vec<String> = tally(sheet.placed.iter().map(|placed| placed.piece.label()))
             .into_iter()
@@ -75,21 +89,25 @@ pub fn page(layout: &Layout, summary: &[String]) -> String {
     html
 }
 
-/// Draws one sheet. `longest` is the length of the longest sheet on the page.
-fn drawing(sheet: &SheetLayout, longest: u32) -> String {
-    // Text and line sizes are in millimetres too, so base them on the sheet
-    // size to keep them readable once the browser has scaled the drawing.
-    let text_size = longest as f64 / 70.0;
+/// Draws one sheet.
+fn drawing(sheet: &SheetLayout) -> String {
+    // Text sizes are in sheet millimetres like everything else, and shrink
+    // with the drawing. A full sheet printed on A4 comes out at about a ninth
+    // of its real size, so text that should be 4 mm tall on paper has to be
+    // about 35 mm tall on the sheet.
+    let paper_scale = (PRINT_WIDTH / sheet.length as f64).min(PRINT_HEIGHT / sheet.width as f64);
+    let text_size = PRINT_TEXT / paper_scale;
+    let number_size = text_size * 1.15;
+    let circle_radius = text_size * 0.8;
     let margin = text_size / 2.0;
 
     let mut svg = String::new();
     svg.push_str(&format!(
-        "<svg viewBox=\"{:.1} {:.1} {:.1} {:.1}\" style=\"width: {:.1}%\">\n",
+        "<svg viewBox=\"{:.1} {:.1} {:.1} {:.1}\">\n",
         -margin,
         -margin,
         sheet.length as f64 + 2.0 * margin,
         sheet.width as f64 + 2.0 * margin,
-        sheet.length as f64 * 100.0 / longest as f64,
     ));
 
     // The bare sheet goes underneath; everything else is drawn over it.
@@ -98,55 +116,69 @@ fn drawing(sheet: &SheetLayout, longest: u32) -> String {
         sheet.length, sheet.width
     ));
 
+    // Remember where the writing goes, to keep the cut numbers off it.
+    let mut labels: Vec<Patch> = Vec::new();
+    let mut numbers: Vec<Patch> = Vec::new();
+
     for offcut in &sheet.offcuts {
         svg.push_str(&rectangle("offcut", offcut));
-        // Only label offcuts big enough to be worth keeping.
-        if offcut.w.min(offcut.h) >= 50 {
-            let size = format!("{} × {}", offcut.w, offcut.h);
-            svg.push_str(&label(
-                "offcut-label",
-                offcut,
-                &["offcut", &size],
-                text_size,
-            ));
+        // Only offcuts with room for full-size writing get their size
+        // written in; smaller ones are scraps, and tiny text helps nobody.
+        let size = format!("{} × {}", offcut.w, offcut.h);
+        let label = label("offcut-label", offcut, "offcut", &size, text_size);
+        if label.text_height >= text_size {
+            svg.push_str(&label.svg);
+            labels.push(label.patch);
         }
     }
 
     for placed in &sheet.placed {
         let piece = &placed.piece;
         let size = format!("{} × {}", piece.length, piece.width);
+        let label = label("part-label", &placed.rect, &piece.name, &size, text_size);
         svg.push_str(&rectangle("part", &placed.rect));
-        svg.push_str(&label(
-            "part-label",
-            &placed.rect,
-            &[&piece.name, &size],
-            text_size,
-        ));
+        svg.push_str(&label.svg);
+        labels.push(label.patch);
     }
 
     // Cuts go on top: a red line down the middle of the strip the blade
-    // removes. The cut's number sits in a circle a third of the way along,
-    // clear of the names written in the middle of the parts.
+    // removes, with the cut's number in a circle on the line.
     for (index, cut) in sheet.cuts.iter().enumerate() {
         let strip = cut.strip;
-        let (start_x, start_y, end_x, end_y, thickness) = if cut.runs_down {
+        let (start, end, thickness) = if cut.runs_down {
             let x = strip.x as f64 + strip.w as f64 / 2.0;
-            (x, strip.y as f64, x, (strip.y + strip.h) as f64, strip.w)
+            (
+                (x, strip.y as f64),
+                (x, (strip.y + strip.h) as f64),
+                strip.w,
+            )
         } else {
             let y = strip.y as f64 + strip.h as f64 / 2.0;
-            (strip.x as f64, y, (strip.x + strip.w) as f64, y, strip.h)
+            (
+                (strip.x as f64, y),
+                ((strip.x + strip.w) as f64, y),
+                strip.h,
+            )
         };
-        let badge_x = start_x + (end_x - start_x) / 3.0;
-        let badge_y = start_y + (end_y - start_y) / 3.0;
+        let (x, y) = number_position(start, end, circle_radius, &labels, &numbers);
+        numbers.push(Patch::centred(
+            x,
+            y,
+            2.0 * circle_radius,
+            2.0 * circle_radius,
+        ));
+
         svg.push_str(&format!(
             "<g class=\"cut\">\
-             <line x1=\"{start_x}\" y1=\"{start_y}\" x2=\"{end_x}\" y2=\"{end_y}\" stroke-width=\"{}\"/>\
-             <circle cx=\"{badge_x:.1}\" cy=\"{badge_y:.1}\" r=\"{:.1}\"/>\
-             <text x=\"{badge_x:.1}\" y=\"{badge_y:.1}\" dy=\"0.35em\" font-size=\"{:.1}\">{}</text>\
+             <line x1=\"{}\" y1=\"{}\" x2=\"{}\" y2=\"{}\" stroke-width=\"{}\"/>\
+             <circle cx=\"{x:.1}\" cy=\"{y:.1}\" r=\"{circle_radius:.1}\"/>\
+             <text x=\"{x:.1}\" y=\"{y:.1}\" dy=\"0.35em\" font-size=\"{number_size:.1}\">{}</text>\
              </g>\n",
+            start.0,
+            start.1,
+            end.0,
+            end.1,
             thickness.max(2), // keep even a very thin blade visible
-            text_size * 0.5,
-            text_size * 0.6,
             index + 1,
         ));
     }
@@ -162,26 +194,115 @@ fn rectangle(class: &str, rect: &Rect) -> String {
     )
 }
 
-/// Writes two lines of text in the middle of a rectangle, shrunk to fit and
+/// A patch of the drawing that has writing on it.
+struct Patch {
+    left: f64,
+    top: f64,
+    right: f64,
+    bottom: f64,
+}
+
+impl Patch {
+    /// A patch of the given size with its middle at (`x`, `y`).
+    fn centred(x: f64, y: f64, width: f64, height: f64) -> Patch {
+        Patch {
+            left: x - width / 2.0,
+            top: y - height / 2.0,
+            right: x + width / 2.0,
+            bottom: y + height / 2.0,
+        }
+    }
+
+    fn overlaps(&self, other: &Patch) -> bool {
+        self.left < other.right
+            && other.left < self.right
+            && self.top < other.bottom
+            && other.top < self.bottom
+    }
+}
+
+/// Chooses where on a cut line to write the cut's number: as near the middle
+/// of the line as possible without covering a label or another cut's number.
+/// On a crowded sheet that can be impossible; then covering part of a label
+/// is better than covering another number.
+fn number_position(
+    start: (f64, f64),
+    end: (f64, f64),
+    radius: f64,
+    labels: &[Patch],
+    numbers: &[Patch],
+) -> (f64, f64) {
+    let middle = ((start.0 + end.0) / 2.0, (start.1 + end.1) / 2.0);
+    // A cut runs either straight down or straight along, so one of these is zero.
+    let length = (end.0 - start.0) + (end.1 - start.1);
+    if length <= 0.0 {
+        return middle;
+    }
+    // How far one millimetre along the line moves us in x and in y.
+    let (step_x, step_y) = ((end.0 - start.0) / length, (end.1 - start.1) / length);
+
+    let mut clear_of_numbers = None;
+
+    // Try the middle first, then step outwards on both sides, stopping one
+    // radius short of the ends so the whole circle stays on the line.
+    let furthest = length / 2.0 - radius;
+    let mut distance = 0.0;
+    while distance <= furthest {
+        for side in [1.0, -1.0] {
+            let x = middle.0 + step_x * distance * side;
+            let y = middle.1 + step_y * distance * side;
+            let circle = Patch::centred(x, y, 2.0 * radius, 2.0 * radius);
+            if numbers.iter().any(|patch| patch.overlaps(&circle)) {
+                continue;
+            }
+            if !labels.iter().any(|patch| patch.overlaps(&circle)) {
+                return (x, y);
+            }
+            // Remember the first spot that at least misses the other numbers.
+            if clear_of_numbers.is_none() {
+                clear_of_numbers = Some((x, y));
+            }
+        }
+        distance += radius / 2.0;
+    }
+    clear_of_numbers.unwrap_or(middle)
+}
+
+/// A piece of writing for the drawing.
+struct Label {
+    /// The SVG that draws it.
+    svg: String,
+    /// The part of the drawing it covers.
+    patch: Patch,
+    /// How tall its letters are, in sheet millimetres.
+    text_height: f64,
+}
+
+/// Writes a name and a size in the middle of a rectangle, shrunk to fit and
 /// turned on its side when the rectangle is taller than it is wide.
-fn label(class: &str, rect: &Rect, lines: &[&str; 2], text_size: f64) -> String {
+fn label(class: &str, rect: &Rect, name: &str, size: &str, text_size: f64) -> Label {
     let upright = rect.h > rect.w;
     let (long_side, short_side) = if upright {
-        (rect.h, rect.w)
+        (rect.h as f64, rect.w as f64)
     } else {
-        (rect.w, rect.h)
+        (rect.w as f64, rect.h as f64)
     };
 
-    // A letter is roughly 0.6 times as wide as the text is tall. Use that to
-    // find the biggest text that still fits both along and across.
-    let letters = lines[0]
-        .chars()
-        .count()
-        .max(lines[1].chars().count())
-        .max(1);
-    let fits_along = long_side as f64 * 0.9 / (letters as f64 * 0.6);
-    let fits_across = short_side as f64 / 3.0;
-    let size = text_size.min(fits_along).min(fits_across);
+    // A letter is roughly 0.6 times as wide as the text is tall, and a line
+    // of text needs about 1.5 times its height. Use that to find the biggest
+    // text that still fits both along and across the rectangle.
+    let biggest_text = |letters: usize, lines: f64| {
+        let fits_along = long_side * 0.9 / (letters.max(1) as f64 * 0.6);
+        let fits_across = short_side / (lines * 1.5);
+        text_size.min(fits_along).min(fits_across)
+    };
+
+    // Name above size reads best, but in a narrow strip putting them side by
+    // side on one line allows bigger text.
+    let one_line = format!("{name} ({size})");
+    let (name_letters, size_letters) = (name.chars().count(), size.chars().count());
+    let stacked = biggest_text(name_letters.max(size_letters), 2.0);
+    let side_by_side = biggest_text(one_line.chars().count(), 1.0);
 
     let middle_x = rect.x as f64 + rect.w as f64 / 2.0;
     let middle_y = rect.y as f64 + rect.h as f64 / 2.0;
@@ -191,16 +312,40 @@ fn label(class: &str, rect: &Rect, lines: &[&str; 2], text_size: f64) -> String 
         String::new()
     };
 
-    // `dy` moves each line relative to the one before, in units of the text
-    // height: the first line sits just above the middle, the second below.
-    format!(
-        "<text class=\"{class}\" font-size=\"{size:.1}\" y=\"{middle_y}\"{turn}>\
-         <tspan x=\"{middle_x}\" dy=\"-0.3em\">{}</tspan>\
-         <tspan x=\"{middle_x}\" dy=\"1.15em\">{}</tspan>\
-         </text>\n",
-        escape(lines[0]),
-        escape(lines[1]),
-    )
+    // `dy` moves a line of text down by a share of the text height. One line
+    // moves down a little to sit centred on the middle; with two lines the
+    // first sits just above the middle and the second just below.
+    let (text_height, letters, lines, tspans) = if side_by_side > stacked {
+        let tspans = format!(
+            "<tspan x=\"{middle_x}\" dy=\"0.35em\">{}</tspan>",
+            escape(&one_line)
+        );
+        (side_by_side, one_line.chars().count(), 1.0, tspans)
+    } else {
+        let tspans = format!(
+            "<tspan x=\"{middle_x}\" dy=\"-0.3em\">{}</tspan><tspan x=\"{middle_x}\" dy=\"1.15em\">{}</tspan>",
+            escape(name),
+            escape(size),
+        );
+        (stacked, name_letters.max(size_letters), 2.0, tspans)
+    };
+    let svg = format!(
+        "<text class=\"{class}\" font-size=\"{text_height:.1}\" y=\"{middle_y}\"{turn}>{tspans}</text>\n"
+    );
+
+    // The space the writing takes up, turned the same way as the text.
+    let along = letters as f64 * 0.6 * text_height;
+    let across = lines * 1.2 * text_height;
+    let patch = if upright {
+        Patch::centred(middle_x, middle_y, across, along)
+    } else {
+        Patch::centred(middle_x, middle_y, along, across)
+    };
+    Label {
+        svg,
+        patch,
+        text_height,
+    }
 }
 
 /// Replaces the characters that have a special meaning in HTML, so a part
@@ -216,6 +361,140 @@ mod tests {
     use super::*;
     use crate::input;
     use crate::layout::best_layout;
+
+    /// Finds `name="..."` after the first occurrence of `after` and returns
+    /// the numbers inside the quotes.
+    fn numbers_in(svg: &str, after: &str, name: &str) -> Vec<f64> {
+        let rest = &svg[svg.find(after).expect(after) + after.len()..];
+        let start = rest.find(&format!("{name}=\"")).expect(name) + name.len() + 2;
+        let end = start + rest[start..].find('"').unwrap();
+        rest[start..end]
+            .split(' ')
+            .map(|number| number.parse().unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn writing_is_big_enough_to_read_on_a4_whatever_the_sheet_size() {
+        for (length, width) in [
+            (2440, 1220),
+            (800, 400),
+            (1220, 1220),
+            (600, 1200),
+            (3050, 1525),
+        ] {
+            // One part taking up a quarter of the sheet, so there are cuts to number.
+            let job = input::parse(&format!(
+                "sheet, {length}, {width}\npart, Panel, {}, {}",
+                length / 2,
+                width / 2
+            ))
+            .unwrap();
+            let svg = drawing(&best_layout(&job).sheets[0]);
+
+            // The browser shrinks the drawing until it fits the printed page
+            // both ways, so the smaller of the two scales applies.
+            let view_box = numbers_in(&svg, "<svg", "viewBox");
+            let paper_scale = (PRINT_WIDTH / view_box[2]).min(PRINT_HEIGHT / view_box[3]);
+
+            let cut_number = numbers_in(&svg, "<circle", "font-size")[0] * paper_scale;
+            let part_name = numbers_in(&svg, "class=\"part-label\"", "font-size")[0] * paper_scale;
+            assert!(
+                cut_number >= 4.0,
+                "{length} × {width}: cut numbers are {cut_number:.1} mm"
+            );
+            assert!(
+                part_name >= 3.5,
+                "{length} × {width}: part names are {part_name:.1} mm"
+            );
+        }
+    }
+
+    #[test]
+    fn each_sheet_prints_on_its_own_sideways_page() {
+        let job = input::parse("sheet, 1000, 500, 2\npart, Top, 900, 400, 2").unwrap();
+        let html = page(&best_layout(&job), &[]);
+
+        assert_eq!(html.matches("<section>").count(), 2);
+        assert!(html.contains("@page { size: landscape; margin: 10mm; }"));
+        assert!(html.contains("section { break-before: page;"));
+        // The printed drawing gets the height the text sizes were worked out for.
+        assert!(html.contains(&format!("svg {{ max-height: {PRINT_HEIGHT}mm; }}")));
+    }
+
+    #[test]
+    fn a_cut_number_goes_in_the_middle_of_a_clear_line() {
+        let position = number_position((100.0, 50.0), (100.0, 450.0), 20.0, &[], &[]);
+        assert_eq!(position, (100.0, 250.0));
+    }
+
+    #[test]
+    fn a_cut_number_moves_along_its_line_to_stay_off_a_label() {
+        // A label sits right beside the middle of an upright cut line.
+        let label = Patch::centred(130.0, 250.0, 60.0, 80.0);
+        let (x, y) = number_position((100.0, 50.0), (100.0, 450.0), 20.0, &[label], &[]);
+
+        assert_eq!(x, 100.0, "the number stays on its line");
+        assert!(
+            (70.0..=430.0).contains(&y),
+            "the circle stays between the ends of the line"
+        );
+        let circle = Patch::centred(x, y, 40.0, 40.0);
+        assert!(!circle.overlaps(&Patch::centred(130.0, 250.0, 60.0, 80.0)));
+    }
+
+    #[test]
+    fn a_cut_number_covers_a_label_rather_than_another_number() {
+        // The label lies over the whole line; another number sits in the middle.
+        let label = Patch::centred(250.0, 100.0, 500.0, 50.0);
+        let other_number = Patch::centred(250.0, 100.0, 40.0, 40.0);
+        let (x, y) = number_position(
+            (0.0, 100.0),
+            (500.0, 100.0),
+            20.0,
+            &[label],
+            &[other_number],
+        );
+
+        assert_eq!(y, 100.0);
+        let circle = Patch::centred(x, y, 40.0, 40.0);
+        assert!(!circle.overlaps(&Patch::centred(250.0, 100.0, 40.0, 40.0)));
+    }
+
+    #[test]
+    fn a_narrow_strip_gets_its_name_and_size_on_one_line() {
+        let strip = Rect {
+            x: 0,
+            y: 0,
+            w: 564,
+            h: 100,
+        };
+        let one_line = label("part-label", &strip, "Top rail", "564 × 100", 35.0);
+        assert_eq!(one_line.svg.matches("<tspan").count(), 1);
+        assert!(one_line.svg.contains(">Top rail (564 × 100)</tspan>"));
+        assert_eq!(one_line.text_height, 35.0);
+
+        let panel = Rect {
+            x: 0,
+            y: 0,
+            w: 720,
+            h: 560,
+        };
+        let stacked = label("part-label", &panel, "Side", "720 × 560", 35.0);
+        assert_eq!(stacked.svg.matches("<tspan").count(), 2);
+        assert_eq!(stacked.text_height, 35.0);
+    }
+
+    #[test]
+    fn only_offcuts_with_room_for_readable_writing_are_labelled() {
+        // The part leaves a 497 × 320 offcut beside it and a 500 × 17 sliver below.
+        let job = input::parse("sheet, 1000, 320\npart, Top, 500, 300").unwrap();
+        let svg = drawing(&best_layout(&job).sheets[0]);
+
+        assert_eq!(svg.matches("class=\"offcut\"").count(), 2);
+        assert_eq!(svg.matches("class=\"offcut-label\"").count(), 1);
+        assert!(svg.contains(">497 × 320</tspan>"));
+    }
 
     #[test]
     fn sheets_to_buy_are_marked() {

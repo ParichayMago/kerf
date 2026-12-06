@@ -28,8 +28,12 @@ cargo run -- examples/cabinet.txt
 ```
 
 This writes `examples/cabinet.html` next to the job file. Open it in a web
-browser to see the diagrams, and print it from there to take to the garage.
-To choose where the page goes, give a second file name.
+browser to see the diagrams. To choose where the page goes, give a second
+file name.
+
+Print it from the browser to take to the garage. The summary comes out on the
+first page and every sheet after that fills a page of its own, turned
+sideways. If the pages come out upright, choose Landscape in the print dialog.
 
 ## The job file
 
