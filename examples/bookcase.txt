@@ -1,0 +1,14 @@
+# A bookcase: an 18 mm carcass with a 6 mm back.
+kerf, 3
+
+# A thickness is a number with "mm" after it. A part is only cut from
+# sheets of its own thickness, and each thickness gets its own number to buy.
+sheet, 2440, 1220, buy, 18mm
+sheet, 2440, 1220, buy, 6mm
+
+part, Side,   1800, 300, 2, 18mm, grain
+part, Top,     564, 300, 18mm
+part, Bottom,  564, 300, 18mm
+part, Shelf,   562, 280, 4, 18mm
+part, Kick,    564,  80, 18mm
+part, Back,   1790, 590, 6mm, grain

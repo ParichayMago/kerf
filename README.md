@@ -6,8 +6,10 @@ blade (the kerf) is counted for every cut.
 
 ## Using it
 
-Write the job in a text file (see [examples/cabinet.txt](examples/cabinet.txt)
-and [examples/utility-room.txt](examples/utility-room.txt)):
+Write the job in a text file. There are three to copy from:
+[examples/cabinet.txt](examples/cabinet.txt),
+[examples/utility-room.txt](examples/utility-room.txt) and
+[examples/bookcase.txt](examples/bookcase.txt), which uses two thicknesses.
 
 ```text
 kerf, 3
@@ -41,6 +43,15 @@ sideways. If the pages come out upright, choose Landscape in the print dialog.
 - Every size is in whole millimetres. If your blade is 3.2 mm, write `kerf, 4`.
 - Leave out the `kerf` line and 3 mm is used.
 - "How many" is optional and means 1 when left out.
+- Sheets and parts can say how thick they are: `sheet, 2440, 1220, buy, 6mm`
+  and `part, Back, 1790, 590, 6mm`. A part is only cut from sheets of its own
+  thickness, and each thickness gets its own number to buy. The `mm` matters:
+  a bare `6` at the end of a part line means six of them. Thicknesses may have
+  a decimal point, such as `5.5mm`.
+- Lines that give no thickness only go with each other, so a job in a single
+  thickness does not need to mention it.
+- The fields after the width (how many, thickness, `buy`, `grain`) can come in
+  any order.
 - Write `buy` as a sheet's "how many" when you have not bought it yet. The
   program then works out how many of that sheet the job needs and tells you.
   Sheets you already have are used first whenever that means buying less.

@@ -67,10 +67,9 @@ pub fn page(layout: &Layout, summary: &[String]) -> String {
 
     for (index, sheet) in layout.sheets.iter().enumerate() {
         html.push_str(&format!(
-            "<section>\n<h2>Sheet {}: {} × {}{}</h2>\n",
+            "<section>\n<h2>Sheet {}: {}{}</h2>\n",
             index + 1,
-            sheet.length,
-            sheet.width,
+            sheet.label(),
             if sheet.bought { " (to buy)" } else { "" },
         ));
         html.push_str(&drawing(sheet));
@@ -497,6 +496,15 @@ mod tests {
     }
 
     #[test]
+    fn a_sheet_heading_gives_the_thickness() {
+        let job = input::parse(include_str!("../examples/bookcase.txt")).unwrap();
+        let html = page(&best_layout(&job), &[]);
+
+        assert!(html.contains("<h2>Sheet 1: 2440 × 1220 × 18 mm (to buy)</h2>"));
+        assert!(html.contains("<h2>Sheet 2: 2440 × 1220 × 6 mm (to buy)</h2>"));
+    }
+
+    #[test]
     fn sheets_to_buy_are_marked() {
         let job = input::parse(
             "sheet, 1000, 500, buy\nsheet, 600, 300\npart, Top, 900, 400\npart, Rail, 550, 250",
@@ -505,8 +513,8 @@ mod tests {
         let html = page(&best_layout(&job), &[]);
 
         assert_eq!(html.matches("<h2>").count(), 2);
-        assert!(html.contains(": 1000 × 500 (to buy)</h2>"));
-        assert!(html.contains(": 600 × 300</h2>"));
+        assert!(html.contains(": 1000 × 500 mm (to buy)</h2>"));
+        assert!(html.contains(": 600 × 300 mm</h2>"));
     }
 
     #[test]
@@ -530,7 +538,7 @@ mod tests {
             html.matches("class=\"cut\"").count(),
             layout.sheets[0].cuts.len()
         );
-        assert!(html.contains("<h2>Sheet 1: 1000 × 500</h2>"));
+        assert!(html.contains("<h2>Sheet 1: 1000 × 500 mm</h2>"));
         assert!(html.contains("<p>A summary line.</p>"));
         assert!(html.contains("<p class=\"warning\">NOT CUT: 1 × Thing.</p>"));
         assert!(html.contains(

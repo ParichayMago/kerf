@@ -48,6 +48,8 @@ pub struct Piece {
     pub length: u32,
     pub width: u32,
     pub can_turn: bool,
+    /// How thick the piece is, or `None` when the job file does not say.
+    pub thickness: Option<f64>,
 }
 
 impl Piece {
@@ -100,6 +102,8 @@ pub struct Cut {
 pub struct SheetLayout {
     pub length: u32,
     pub width: u32,
+    /// How thick the sheet is, or `None` when the job file does not say.
+    pub thickness: Option<f64>,
     /// True for a sheet that has to be bought, false for one you have.
     pub bought: bool,
     pub placed: Vec<Placed>,
@@ -163,13 +167,22 @@ impl Layout {
             .unwrap_or(0)
     }
 
-    /// The biggest single offcut on any sheet, if there is one.
-    pub fn largest_offcut(&self) -> Option<Rect> {
-        self.sheets
-            .iter()
-            .flat_map(|sheet| &sheet.offcuts)
-            .copied()
-            .max_by_key(Rect::area)
+    /// The biggest single offcut, if there is one, together with the
+    /// position in `sheets` of the sheet it is on.
+    pub fn largest_offcut(&self) -> Option<(usize, Rect)> {
+        let mut largest: Option<(usize, Rect)> = None;
+        for (index, sheet) in self.sheets.iter().enumerate() {
+            for offcut in &sheet.offcuts {
+                let bigger = match largest {
+                    Some((_, largest_so_far)) => offcut.area() > largest_so_far.area(),
+                    None => true,
+                };
+                if bigger {
+                    largest = Some((index, *offcut));
+                }
+            }
+        }
+        largest
     }
 
     /// Decides which of two layouts to keep.
@@ -193,7 +206,11 @@ impl Layout {
             return self.emptiest_sheet() < other.emptiest_sheet();
         }
         // Then: one big offcut is more useful than several small ones.
-        let largest = |layout: &Layout| layout.largest_offcut().map_or(0, |offcut| offcut.area());
+        let largest = |layout: &Layout| {
+            layout
+                .largest_offcut()
+                .map_or(0, |(_, offcut)| offcut.area())
+        };
         largest(self) > largest(other)
     }
 }
@@ -281,6 +298,7 @@ struct Strategy {
 struct StockSheet {
     length: u32,
     width: u32,
+    thickness: Option<f64>,
     bought: bool,
 }
 
@@ -300,20 +318,53 @@ struct Spot {
 
 /// Finds the best layout it can for a job.
 pub fn best_layout(job: &Job) -> Layout {
+    // The thicknesses the parts come in, in the order they first appear.
+    // Parts that give no thickness count as one more kind.
+    let mut thicknesses: Vec<Option<f64>> = Vec::new();
+    for part in &job.parts {
+        if !thicknesses.contains(&part.thickness) {
+            thicknesses.push(part.thickness);
+        }
+    }
+
+    // A part can only be cut from a sheet of its own thickness, so each
+    // thickness is a separate puzzle. Solve them one by one and put the
+    // answers together.
+    let mut whole = Layout {
+        sheets: Vec::new(),
+        unplaced: Vec::new(),
+    };
+    for thickness in thicknesses {
+        let layout = best_layout_for_thickness(job, thickness);
+        whole.sheets.extend(layout.sheets);
+        whole.unplaced.extend(layout.unplaced);
+    }
+    whole
+}
+
+/// Lays out the parts of one thickness on the sheets of that thickness.
+fn best_layout_for_thickness(job: &Job, thickness: Option<f64>) -> Layout {
     // Write out every single piece and every single sheet.
     let mut pieces = Vec::new();
     for part in &job.parts {
+        if part.thickness != thickness {
+            continue;
+        }
         for _ in 0..part.count {
             pieces.push(Piece {
                 name: part.name.clone(),
                 length: part.length,
                 width: part.width,
                 can_turn: !part.keep_grain,
+                thickness,
             });
         }
     }
     let mut stock = Vec::new();
     for sheet in &job.sheets {
+        if sheet.thickness != thickness {
+            continue;
+        }
         let (count, bought) = match sheet.supply {
             Supply::InStock(count) => (count as usize, false),
             // One sheet per piece is the most a job could ever need, so
@@ -324,6 +375,7 @@ pub fn best_layout(job: &Job) -> Layout {
             stock.push(StockSheet {
                 length: sheet.length,
                 width: sheet.width,
+                thickness,
                 bought,
             });
         }
@@ -605,11 +657,21 @@ fn find_best_spot(sheets: &[SheetLayout], piece: &Piece, rule: FitRule) -> Optio
 }
 
 impl SheetLayout {
+    /// The sheet's size as it is written in lists, for example
+    /// `2440 × 1220 mm`, or `2440 × 1220 × 18 mm` when the thickness is known.
+    pub fn label(&self) -> String {
+        match self.thickness {
+            Some(thickness) => format!("{} × {} × {thickness} mm", self.length, self.width),
+            None => format!("{} × {} mm", self.length, self.width),
+        }
+    }
+
     /// A fresh sheet: nothing placed, and the whole sheet is free.
     fn new(sheet: StockSheet) -> SheetLayout {
         SheetLayout {
             length: sheet.length,
             width: sheet.width,
+            thickness: sheet.thickness,
             bought: sheet.bought,
             placed: Vec::new(),
             cuts: Vec::new(),
@@ -822,6 +884,10 @@ mod tests {
             pieces_found += sheet.placed.len();
 
             for placed in &sheet.placed {
+                assert_eq!(
+                    placed.piece.thickness, sheet.thickness,
+                    "{placed:?} is on a sheet of the wrong thickness"
+                );
                 let (w, h) = (placed.rect.w, placed.rect.h);
                 let (length, width) = (placed.piece.length, placed.piece.width);
                 assert!(
@@ -977,6 +1043,68 @@ mod tests {
         assert_eq!(sheets_cut(&layout), [(2440, 1220, true)]);
     }
 
+    /// Lists, for each sheet a layout cuts, its thickness and the names of
+    /// the parts on it in alphabetical order.
+    fn parts_by_sheet(layout: &Layout) -> Vec<(Option<f64>, Vec<&str>)> {
+        let mut sheets = Vec::new();
+        for sheet in &layout.sheets {
+            let mut names: Vec<&str> = sheet
+                .placed
+                .iter()
+                .map(|placed| placed.piece.name.as_str())
+                .collect();
+            names.sort();
+            sheets.push((sheet.thickness, names));
+        }
+        sheets
+    }
+
+    #[test]
+    fn a_thin_back_gets_a_sheet_of_its_own_thickness() {
+        let job = input::parse(include_str!("../examples/bookcase.txt")).unwrap();
+        let layout = best_layout(&job);
+
+        assert!(layout.unplaced.is_empty());
+        assert_eq!(
+            parts_by_sheet(&layout),
+            [
+                (
+                    Some(18.0),
+                    vec![
+                        "Bottom", "Kick", "Shelf", "Shelf", "Shelf", "Shelf", "Side", "Side", "Top"
+                    ]
+                ),
+                (Some(6.0), vec!["Back"]),
+            ]
+        );
+        assert!(layout.sheets.iter().all(|sheet| sheet.bought));
+        check(&layout, job.kerf, 10);
+    }
+
+    #[test]
+    fn parts_and_sheets_without_a_thickness_only_go_with_each_other() {
+        let layout = layout_for(
+            "sheet, 2440, 1220, buy, 18mm\nsheet, 600, 400\n\
+             part, Shelf, 500, 300\npart, Side, 500, 300, 18mm",
+        );
+        assert!(layout.unplaced.is_empty());
+        assert_eq!(
+            parts_by_sheet(&layout),
+            [(None, vec!["Shelf"]), (Some(18.0), vec!["Side"])]
+        );
+        assert_eq!(sheets_cut(&layout), [(600, 400, false), (2440, 1220, true)]);
+    }
+
+    #[test]
+    fn a_part_with_no_sheet_of_its_thickness_is_left_out() {
+        let layout = layout_for(
+            "sheet, 2440, 1220, buy, 18mm\npart, Back, 700, 500, 6mm\npart, Shelf, 500, 300, 18mm",
+        );
+        assert_eq!(layout.unplaced.len(), 1);
+        assert_eq!(layout.unplaced[0].name, "Back");
+        assert_eq!(parts_by_sheet(&layout), [(Some(18.0), vec!["Shelf"])]);
+    }
+
     #[test]
     fn the_smallest_sheet_that_does_the_job_is_used() {
         let layout = layout_for("sheet, 2440, 1220\nsheet, 1200, 600\npart, Shelf, 500, 300, 2");
@@ -1046,6 +1174,7 @@ mod tests {
             let sheet = |length, width, bought| StockSheet {
                 length,
                 width,
+                thickness: None,
                 bought,
             };
             let stock = vec![
@@ -1059,6 +1188,7 @@ mod tests {
                     length: 50 + random(1300),
                     width: 50 + random(700),
                     can_turn: random(2) == 0,
+                    thickness: None,
                 })
                 .collect();
             jobs.push((pieces, stock, kerf));

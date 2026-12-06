@@ -4,10 +4,15 @@
 //!
 //! ```text
 //! kerf,  3
-//! sheet, 2440, 1220, buy
-//! sheet, 1200, 600,  2
-//! part,  Side, 720, 560, 2, grain
+//! sheet, 2440, 1220, buy, 18mm
+//! sheet, 1200, 600,  2,   18mm
+//! sheet, 2440, 1220, buy, 6mm
+//! part,  Side, 720, 560, 2, 18mm, grain
+//! part,  Back, 720, 600, 6mm
 //! ```
+//!
+//! The first fields of a line are fixed. The ones after the width are all
+//! optional and can come in any order: a count, a thickness, `buy` or `grain`.
 
 /// The blade width used when the file has no `kerf` line.
 const DEFAULT_KERF: u32 = 3;
@@ -17,6 +22,7 @@ const DEFAULT_KERF: u32 = 3;
 const MAX_KERF: u32 = 50;
 const MAX_SIZE: u32 = 100_000;
 const MAX_COUNT: u32 = 10_000;
+const MAX_THICKNESS: f64 = 1000.0;
 
 /// One kind of sheet to cut the parts from. All sizes are whole millimetres.
 pub struct SheetSpec {
@@ -24,6 +30,8 @@ pub struct SheetSpec {
     pub length: u32,
     pub width: u32,
     pub supply: Supply,
+    /// How thick the sheet is, or `None` when the line does not say.
+    pub thickness: Option<f64>,
 }
 
 /// How many sheets of one kind there are.
@@ -43,6 +51,9 @@ pub struct PartSpec {
     pub count: u32,
     /// When true, the part's length must run along the sheet's length.
     pub keep_grain: bool,
+    /// How thick the part is, or `None` when the line does not say. A part
+    /// is only cut from sheets that say the same.
+    pub thickness: Option<f64>,
 }
 
 /// Everything the job file says.
@@ -81,36 +92,47 @@ fn parse_line(line: &str, job: &mut Job) -> Result<(), String> {
     let fields: Vec<&str> = line.split(',').map(str::trim).collect();
 
     // A slice pattern lets us name the fields and check how many there are
-    // in one step. `rest @ ..` collects whatever fields are left over.
+    // in one step. `options @ ..` collects whatever fields are left over.
     match fields.as_slice() {
         [""] => {} // a blank line or a comment
 
         ["kerf", width] => job.kerf = number(width, "the kerf", 0, MAX_KERF)?,
 
-        ["sheet", length, width, rest @ ..] => job.sheets.push(SheetSpec {
-            length: number(length, "the length", 1, MAX_SIZE)?,
-            width: number(width, "the width", 1, MAX_SIZE)?,
-            supply: match rest {
-                ["buy"] => Supply::Buy,
-                _ => Supply::InStock(count(rest)?),
-            },
-        }),
+        ["sheet", length, width, options @ ..] => {
+            let options = read_options(options)?;
+            if options.grain {
+                return Err("only a part can say `grain`".to_string());
+            }
+            let supply = match (options.buy, options.count) {
+                (true, None) => Supply::Buy,
+                (true, Some(_)) => {
+                    return Err("give either how many you have or `buy`, not both".to_string());
+                }
+                (false, count) => Supply::InStock(count.unwrap_or(1)),
+            };
+            job.sheets.push(SheetSpec {
+                length: number(length, "the length", 1, MAX_SIZE)?,
+                width: number(width, "the width", 1, MAX_SIZE)?,
+                supply,
+                thickness: options.thickness,
+            });
+        }
 
-        ["part", name, length, width, rest @ ..] => {
+        ["part", name, length, width, options @ ..] => {
             if name.is_empty() {
                 return Err("the part needs a name".to_string());
             }
-            // A final `grain` field is optional; take it off if it is there.
-            let (keep_grain, rest) = match rest {
-                [before @ .., "grain"] => (true, before),
-                _ => (false, rest),
-            };
+            let options = read_options(options)?;
+            if options.buy {
+                return Err("only a sheet can say `buy`".to_string());
+            }
             job.parts.push(PartSpec {
                 name: name.to_string(),
                 length: number(length, "the length", 1, MAX_SIZE)?,
                 width: number(width, "the width", 1, MAX_SIZE)?,
-                count: count(rest)?,
-                keep_grain,
+                count: options.count.unwrap_or(1),
+                keep_grain: options.grain,
+                thickness: options.thickness,
             });
         }
 
@@ -131,12 +153,52 @@ fn parse_line(line: &str, job: &mut Job) -> Result<(), String> {
     Ok(())
 }
 
-/// Reads the optional "how many" field. Leaving it out means one.
-fn count(fields: &[&str]) -> Result<u32, String> {
-    match fields {
-        [] => Ok(1),
-        [text] => number(text, "the count", 1, MAX_COUNT),
-        _ => Err("there are too many fields on this line".to_string()),
+/// The optional fields at the end of a sheet or part line.
+#[derive(Default)]
+struct Options {
+    count: Option<u32>,
+    thickness: Option<f64>,
+    buy: bool,
+    grain: bool,
+}
+
+/// Works out what each optional field is from the way it is written:
+/// `buy` and `grain` are words, a thickness ends in `mm`, and anything else
+/// has to be a count.
+fn read_options(fields: &[&str]) -> Result<Options, String> {
+    // `Options::default()` starts with no count, no thickness and both words off.
+    let mut options = Options::default();
+
+    for field in fields {
+        if *field == "buy" {
+            options.buy = true;
+        } else if *field == "grain" {
+            options.grain = true;
+        } else if let Some(millimetres) = field.strip_suffix("mm") {
+            if options.thickness.is_some() {
+                return Err("the thickness is given twice".to_string());
+            }
+            options.thickness = Some(thickness(millimetres.trim())?);
+        } else {
+            if let Some(count) = options.count {
+                return Err(format!(
+                    "the count is given twice, as `{count}` and `{field}`; a thickness needs `mm` after it, like `6mm`"
+                ));
+            }
+            options.count = Some(number(field, "the count", 1, MAX_COUNT)?);
+        }
+    }
+    Ok(options)
+}
+
+/// Reads a thickness. Unlike the other sizes it may have a decimal point,
+/// because it is only ever compared, never added up.
+fn thickness(text: &str) -> Result<f64, String> {
+    match text.parse::<f64>() {
+        Ok(value) if value > 0.0 && value <= MAX_THICKNESS => Ok(value),
+        _ => Err(format!(
+            "the thickness must be a number of millimetres, like `6mm` or `5.5mm`, but found `{text}mm`"
+        )),
     }
 }
 
@@ -204,6 +266,47 @@ mod tests {
     }
 
     #[test]
+    fn reads_thicknesses_and_takes_the_optional_fields_in_any_order() {
+        let job = parse(
+            "sheet, 2440, 1220, buy, 18mm\n\
+             sheet, 2440, 1220, 5.5 mm, 2\n\
+             sheet, 1200, 600\n\
+             part, Side, 720, 560, 2, 18mm, grain\n\
+             part, Back, 720, 600, grain, 5.5mm, 3\n\
+             part, Shelf, 560, 400, grain, 2\n",
+        )
+        .unwrap();
+
+        let sheets: Vec<_> = job
+            .sheets
+            .iter()
+            .map(|s| (&s.supply, s.thickness))
+            .collect();
+        assert_eq!(
+            sheets,
+            [
+                (&Supply::Buy, Some(18.0)),
+                (&Supply::InStock(2), Some(5.5)),
+                (&Supply::InStock(1), None),
+            ]
+        );
+
+        let parts: Vec<_> = job
+            .parts
+            .iter()
+            .map(|p| (p.name.as_str(), p.count, p.keep_grain, p.thickness))
+            .collect();
+        assert_eq!(
+            parts,
+            [
+                ("Side", 2, true, Some(18.0)),
+                ("Back", 3, true, Some(5.5)),
+                ("Shelf", 2, true, None),
+            ]
+        );
+    }
+
+    #[test]
     fn kerf_is_three_unless_the_file_says_otherwise() {
         let job = parse("sheet, 2440, 1220\npart, Shelf, 560, 400").unwrap();
         assert_eq!(job.kerf, 3);
@@ -247,12 +350,32 @@ mod tests {
                 "line 3: write a part like `part, Shelf, 560, 400, 2`",
             ),
             (
-                "part, Shelf, 560, 400, 2, 3",
-                "line 3: there are too many fields on this line",
+                "part, Back, 560, 400, 2, 6",
+                "line 3: the count is given twice, as `2` and `6`; a thickness needs `mm` after it, like `6mm`",
             ),
             (
-                "part, Shelf, 560, 400, grain, 2",
-                "line 3: there are too many fields on this line",
+                "part, Back, 560, 400, 6mm, 9mm",
+                "line 3: the thickness is given twice",
+            ),
+            (
+                "part, Back, 560, 400, thinmm",
+                "line 3: the thickness must be a number of millimetres, like `6mm` or `5.5mm`, but found `thinmm`",
+            ),
+            (
+                "sheet, 2440, 1220, 0mm",
+                "line 3: the thickness must be a number of millimetres, like `6mm` or `5.5mm`, but found `0mm`",
+            ),
+            (
+                "part, Shelf, 560, 400, buy",
+                "line 3: only a sheet can say `buy`",
+            ),
+            (
+                "sheet, 2440, 1220, grain",
+                "line 3: only a part can say `grain`",
+            ),
+            (
+                "sheet, 2440, 1220, 2, buy",
+                "line 3: give either how many you have or `buy`, not both",
             ),
             ("part, , 560, 400", "line 3: the part needs a name"),
             (

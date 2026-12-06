@@ -20,8 +20,8 @@ mod layout;
 use std::fs;
 use std::path::PathBuf;
 
-use input::{Job, Supply};
-use layout::{Layout, Piece, tally};
+use input::{Job, SheetSpec, Supply};
+use layout::{Layout, Piece, SheetLayout, tally};
 
 fn main() {
     if let Err(message) = run() {
@@ -78,11 +78,10 @@ fn summarise(job: &Job, layout: &Layout) -> Vec<String> {
     // What to buy, when the job file asks for that to be worked out.
     if job.sheets.iter().any(|sheet| sheet.supply == Supply::Buy) {
         let bought = layout.sheets.iter().filter(|sheet| sheet.bought);
-        let to_buy: Vec<String> =
-            tally(bought.map(|sheet| format!("{} × {} mm", sheet.length, sheet.width)))
-                .into_iter()
-                .map(|(count, size)| format!("{count} of {size}"))
-                .collect();
+        let to_buy: Vec<String> = tally(bought.map(SheetLayout::label))
+            .into_iter()
+            .map(|(count, size)| format!("{count} of {size}"))
+            .collect();
         if to_buy.is_empty() {
             lines.push("Sheets to buy: none.".to_string());
         } else {
@@ -114,29 +113,52 @@ fn summarise(job: &Job, layout: &Layout) -> Vec<String> {
             placed_area * 100 / sheet_area,
         ));
     }
-    if let Some(offcut) = layout.largest_offcut() {
+    if let Some((sheet, offcut)) = layout.largest_offcut() {
         lines.push(format!(
-            "The largest offcut is {} × {} mm.",
-            offcut.w, offcut.h
+            "The largest offcut is {} × {} mm, on sheet {}.",
+            offcut.w,
+            offcut.h,
+            sheet + 1
         ));
     }
 
     // Say which pieces were left out, and why.
-    let (too_big, no_room): (Vec<&Piece>, Vec<&Piece>) =
-        layout.unplaced.iter().partition(|piece| {
-            !job.sheets
-                .iter()
-                .any(|sheet| piece.fits_sheet(sheet.length, sheet.width))
-        });
-    for (pieces, reason) in [
-        (too_big, "too big for any of your sheets"),
-        (no_room, "no room left on your sheets"),
-    ] {
-        for (count, label) in tally(pieces.into_iter().map(Piece::label)) {
-            lines.push(format!("NOT CUT: {count} × {label}, {reason}."));
-        }
+    let left_out = layout
+        .unplaced
+        .iter()
+        .map(|piece| format!("{}, {}", piece.label(), reason_not_cut(job, piece)));
+    for (count, piece_and_reason) in tally(left_out) {
+        lines.push(format!("NOT CUT: {count} × {piece_and_reason}."));
     }
     lines
+}
+
+/// Explains why a piece found no place.
+fn reason_not_cut(job: &Job, piece: &Piece) -> String {
+    // What to call the sheets this piece could have been cut from.
+    let thicknesses_in_use = job.sheets.iter().any(|sheet| sheet.thickness.is_some());
+    let sheets = match piece.thickness {
+        Some(thickness) => format!("{thickness} mm sheets"),
+        None if thicknesses_in_use => "sheets without a thickness".to_string(),
+        None => "sheets".to_string(),
+    };
+
+    let right_thickness: Vec<&SheetSpec> = job
+        .sheets
+        .iter()
+        .filter(|sheet| sheet.thickness == piece.thickness)
+        .collect();
+    let fits_one = right_thickness
+        .iter()
+        .any(|sheet| piece.fits_sheet(sheet.length, sheet.width));
+
+    if right_thickness.is_empty() {
+        format!("the job lists no {sheets}")
+    } else if !fits_one {
+        format!("too big for your {sheets}")
+    } else {
+        format!("no room left on your {sheets}")
+    }
 }
 
 fn square_metres(square_millimetres: u64) -> f64 {
@@ -160,7 +182,7 @@ mod tests {
             [
                 "Sheets to buy: 3 of 2440 × 1220 mm.",
                 "The parts take up 7.20 m² of the 8.93 m² in those sheets (80%).",
-                "The largest offcut is 1237 × 1220 mm.",
+                "The largest offcut is 1237 × 1220 mm, on sheet 3.",
             ]
         );
     }
@@ -174,7 +196,41 @@ mod tests {
         assert_eq!(summary[1], "Sheets used from the ones you have: 2 of 2.");
         assert_eq!(
             summary.last().unwrap(),
-            "NOT CUT: 1 × Giant (3000 × 400), too big for any of your sheets."
+            "NOT CUT: 1 × Giant (3000 × 400), too big for your sheets."
+        );
+    }
+
+    #[test]
+    fn gives_a_number_to_buy_for_each_thickness() {
+        let summary = summary_for(include_str!("../examples/bookcase.txt"));
+        assert_eq!(
+            summary[0],
+            "Sheets to buy: 1 of 2440 × 1220 × 18 mm, 1 of 2440 × 1220 × 6 mm."
+        );
+    }
+
+    #[test]
+    fn says_why_each_part_was_not_cut() {
+        let summary = summary_for(
+            "sheet, 1000, 500, 18mm\n\
+             sheet, 1000, 500\n\
+             part, Shelf, 600, 400, 2, 18mm\n\
+             part, Giant, 3000, 400, 18mm\n\
+             part, Back, 600, 400, 6mm\n\
+             part, Plinth, 2000, 100",
+        );
+        let not_cut: Vec<&String> = summary
+            .iter()
+            .filter(|line| line.starts_with("NOT CUT"))
+            .collect();
+        assert_eq!(
+            not_cut,
+            [
+                "NOT CUT: 1 × Back (600 × 400), the job lists no 6 mm sheets.",
+                "NOT CUT: 1 × Giant (3000 × 400), too big for your 18 mm sheets.",
+                "NOT CUT: 1 × Plinth (2000 × 100), too big for your sheets without a thickness.",
+                "NOT CUT: 1 × Shelf (600 × 400), no room left on your 18 mm sheets.",
+            ]
         );
     }
 
