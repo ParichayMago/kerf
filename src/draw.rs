@@ -42,13 +42,16 @@ const STYLE: &str = "
   }
 ";
 
-/// Builds the whole page.
-pub fn page(layout: &Layout, summary: &[String]) -> String {
+/// Builds the whole page. The job's name goes in every heading, so that
+/// printed pages from different jobs can be told apart.
+pub fn page(job_name: &str, layout: &Layout, summary: &[String]) -> String {
+    let job_name = escape(job_name);
+
     let mut html = String::new();
     html.push_str("<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n");
-    html.push_str("<title>Cutting layout</title>\n");
+    html.push_str(&format!("<title>Cutting layout: {job_name}</title>\n"));
     html.push_str(&format!("<style>{STYLE}</style>\n</head>\n<body>\n"));
-    html.push_str("<h1>Cutting layout</h1>\n");
+    html.push_str(&format!("<h1>Cutting layout: {job_name}</h1>\n"));
 
     for line in summary {
         let class = if line.starts_with("NOT CUT") {
@@ -67,8 +70,9 @@ pub fn page(layout: &Layout, summary: &[String]) -> String {
 
     for (index, sheet) in layout.sheets.iter().enumerate() {
         html.push_str(&format!(
-            "<section>\n<h2>Sheet {}: {}{}</h2>\n",
+            "<section>\n<h2>{job_name}, sheet {} of {}: {}{}</h2>\n",
             index + 1,
+            layout.sheets.len(),
             sheet.label(),
             if sheet.bought { " (to buy)" } else { "" },
         ));
@@ -412,7 +416,7 @@ mod tests {
     #[test]
     fn each_sheet_prints_on_its_own_sideways_page() {
         let job = input::parse("sheet, 1000, 500, 2\npart, Top, 900, 400, 2").unwrap();
-        let html = page(&best_layout(&job), &[]);
+        let html = page("shed", &best_layout(&job), &[]);
 
         assert_eq!(html.matches("<section>").count(), 2);
         assert!(html.contains("@page { size: landscape; margin: 10mm; }"));
@@ -498,10 +502,10 @@ mod tests {
     #[test]
     fn a_sheet_heading_gives_the_thickness() {
         let job = input::parse(include_str!("../examples/bookcase.txt")).unwrap();
-        let html = page(&best_layout(&job), &[]);
+        let html = page("shed", &best_layout(&job), &[]);
 
-        assert!(html.contains("<h2>Sheet 1: 2440 × 1220 × 18 mm (to buy)</h2>"));
-        assert!(html.contains("<h2>Sheet 2: 2440 × 1220 × 6 mm (to buy)</h2>"));
+        assert!(html.contains("<h2>shed, sheet 1 of 2: 2440 × 1220 × 18 mm (to buy)</h2>"));
+        assert!(html.contains("<h2>shed, sheet 2 of 2: 2440 × 1220 × 6 mm (to buy)</h2>"));
     }
 
     #[test]
@@ -510,7 +514,7 @@ mod tests {
             "sheet, 1000, 500, buy\nsheet, 600, 300\npart, Top, 900, 400\npart, Rail, 550, 250",
         )
         .unwrap();
-        let html = page(&best_layout(&job), &[]);
+        let html = page("shed", &best_layout(&job), &[]);
 
         assert_eq!(html.matches("<h2>").count(), 2);
         assert!(html.contains(": 1000 × 500 mm (to buy)</h2>"));
@@ -525,6 +529,7 @@ mod tests {
         .unwrap();
         let layout = best_layout(&job);
         let html = page(
+            "Tom & Jo's <shed>",
             &layout,
             &[
                 "A summary line.".to_string(),
@@ -538,7 +543,9 @@ mod tests {
             html.matches("class=\"cut\"").count(),
             layout.sheets[0].cuts.len()
         );
-        assert!(html.contains("<h2>Sheet 1: 1000 × 500 mm</h2>"));
+        assert!(html.contains("<title>Cutting layout: Tom &amp; Jo's &lt;shed&gt;</title>"));
+        assert!(html.contains("<h1>Cutting layout: Tom &amp; Jo's &lt;shed&gt;</h1>"));
+        assert!(html.contains("<h2>Tom &amp; Jo's &lt;shed&gt;, sheet 1 of 1: 1000 × 500 mm</h2>"));
         assert!(html.contains("<p>A summary line.</p>"));
         assert!(html.contains("<p class=\"warning\">NOT CUT: 1 × Thing.</p>"));
         assert!(html.contains(

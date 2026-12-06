@@ -18,7 +18,7 @@ mod input;
 mod layout;
 
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use input::{Job, SheetSpec, Supply};
 use layout::{Layout, Piece, SheetLayout, tally};
@@ -60,7 +60,7 @@ fn run() -> Result<(), String> {
     let layout = layout::best_layout(&job);
     let summary = summarise(&job, &layout);
 
-    let page = draw::page(&layout, &summary);
+    let page = draw::page(&job_name(&job_path), &layout, &summary);
     fs::write(&page_path, page)
         .map_err(|error| format!("cannot write {}: {error}", page_path.display()))?;
 
@@ -69,6 +69,15 @@ fn run() -> Result<(), String> {
     }
     println!("The cutting diagrams are in {}", page_path.display());
     Ok(())
+}
+
+/// The name that goes on the printed pages: the job file's name without its
+/// folder or its ending, so `plans/garage.txt` is called `garage`.
+fn job_name(job_path: &Path) -> String {
+    match job_path.file_stem() {
+        Some(name) => name.to_string_lossy().into_owned(),
+        None => "job".to_string(),
+    }
 }
 
 /// Describes the result in a few lines, for the terminal and the top of the page.
@@ -168,6 +177,15 @@ fn square_metres(square_millimetres: u64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_job_is_named_after_its_file() {
+        assert_eq!(
+            job_name(Path::new("plans/utility-room.txt")),
+            "utility-room"
+        );
+        assert_eq!(job_name(Path::new("garage")), "garage");
+    }
 
     fn summary_for(job_text: &str) -> Vec<String> {
         let job = input::parse(job_text).unwrap();

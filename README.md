@@ -36,7 +36,8 @@ file name.
 
 Print it from the browser to take to the garage. The summary comes out on the
 first page and every sheet after that fills a page of its own, turned
-sideways. If the pages come out upright, choose Landscape in the print dialog.
+sideways. Every page is headed with the job's name, which is the name of the
+job file: `utility-room.txt` prints as "utility-room, sheet 2 of 4". If the pages come out upright, choose Landscape in the print dialog.
 
 ## The job file
 
