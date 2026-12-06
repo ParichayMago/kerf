@@ -59,6 +59,7 @@ job file: `utility-room.txt` prints as "utility-room, sheet 2 of 4". If the page
 - Length is the direction of the grain, for sheets and parts alike. Parts may
   be turned sideways to save material unless the line ends in `grain`.
 - Anything after a `#` is ignored.
+- Capitals do not matter in `kerf`, `sheet`, `part`, `buy`, `grain` and `mm`.
 
 ## Reading the diagrams
 

@@ -13,6 +13,7 @@
 //!
 //! The first fields of a line are fixed. The ones after the width are all
 //! optional and can come in any order: a count, a thickness, `buy` or `grain`.
+//! Capitals do not matter in the fixed words (`Sheet`, `BUY`, `18MM`).
 
 /// The blade width used when the file has no `kerf` line.
 const DEFAULT_KERF: u32 = 3;
@@ -91,14 +92,19 @@ fn parse_line(line: &str, job: &mut Job) -> Result<(), String> {
     let line = line.split('#').next().unwrap_or("");
     let fields: Vec<&str> = line.split(',').map(str::trim).collect();
 
-    // A slice pattern lets us name the fields and check how many there are
-    // in one step. `options @ ..` collects whatever fields are left over.
-    match fields.as_slice() {
-        [""] => {} // a blank line or a comment
+    // The first field says what kind of line this is. Capitals do not matter
+    // in it, so compare a lower-case copy. Splitting text always gives at
+    // least one field, so `fields[0]` is always there.
+    let kind = fields[0].to_lowercase();
 
-        ["kerf", width] => job.kerf = number(width, "the kerf", 0, MAX_KERF)?,
+    // A slice pattern lets us name the remaining fields and check how many
+    // there are in one step. `options @ ..` collects whatever is left over.
+    match (kind.as_str(), &fields[1..]) {
+        ("", []) => {} // a blank line or a comment
 
-        ["sheet", length, width, options @ ..] => {
+        ("kerf", [width]) => job.kerf = number(width, "the kerf", 0, MAX_KERF)?,
+
+        ("sheet", [length, width, options @ ..]) => {
             let options = read_options(options)?;
             if options.grain {
                 return Err("only a part can say `grain`".to_string());
@@ -118,7 +124,7 @@ fn parse_line(line: &str, job: &mut Job) -> Result<(), String> {
             });
         }
 
-        ["part", name, length, width, options @ ..] => {
+        ("part", [name, length, width, options @ ..]) => {
             if name.is_empty() {
                 return Err("the part needs a name".to_string());
             }
@@ -147,19 +153,19 @@ fn parse_line(line: &str, job: &mut Job) -> Result<(), String> {
             });
         }
 
-        ["kerf", ..] => return Err("write the kerf like `kerf, 3`".to_string()),
-        ["sheet", ..] => {
+        ("kerf", _) => return Err("write the kerf like `kerf, 3`".to_string()),
+        ("sheet", _) => {
             return Err(
                 "write a sheet like `sheet, 2440, 1220, 2` or `sheet, 2440, 1220, buy`".to_string(),
             );
         }
-        ["part", ..] => return Err("write a part like `part, Shelf, 560, 400, 2`".to_string()),
-        [other, ..] => {
+        ("part", _) => return Err("write a part like `part, Shelf, 560, 400, 2`".to_string()),
+        _ => {
             return Err(format!(
-                "expected `kerf`, `sheet` or `part` before the first comma, but found `{other}`"
+                "expected `kerf`, `sheet` or `part` before the first comma, but found `{}`",
+                fields[0]
             ));
         }
-        [] => {} // cannot happen: splitting text always gives at least one field
     }
     Ok(())
 }
@@ -175,21 +181,22 @@ struct Options {
 
 /// Works out what each optional field is from the way it is written:
 /// `buy` and `grain` are words, a thickness ends in `mm`, and anything else
-/// has to be a count.
+/// has to be a count. Capitals do not matter in the words or in `mm`.
 fn read_options(fields: &[&str]) -> Result<Options, String> {
     // `Options::default()` starts with no count, no thickness and both words off.
     let mut options = Options::default();
 
     for field in fields {
-        if *field == "buy" {
+        let lower_case = field.to_lowercase();
+        if lower_case == "buy" {
             options.buy = true;
-        } else if *field == "grain" {
+        } else if lower_case == "grain" {
             options.grain = true;
-        } else if let Some(millimetres) = field.strip_suffix("mm") {
+        } else if let Some(millimetres) = lower_case.strip_suffix("mm") {
             if options.thickness.is_some() {
                 return Err("the thickness is given twice".to_string());
             }
-            options.thickness = Some(thickness(millimetres.trim())?);
+            options.thickness = Some(thickness(millimetres.trim(), field)?);
         } else {
             if let Some(count) = options.count {
                 return Err(format!(
@@ -202,13 +209,14 @@ fn read_options(fields: &[&str]) -> Result<Options, String> {
     Ok(options)
 }
 
-/// Reads a thickness. Unlike the other sizes it may have a decimal point,
-/// because it is only ever compared, never added up.
-fn thickness(text: &str) -> Result<f64, String> {
-    match text.parse::<f64>() {
+/// Reads a thickness from the number in front of the `mm`. Unlike the other
+/// sizes it may have a decimal point, because it is only ever compared,
+/// never added up. `field` is the whole field as typed, for the error message.
+fn thickness(number: &str, field: &str) -> Result<f64, String> {
+    match number.parse::<f64>() {
         Ok(value) if value > 0.0 && value <= MAX_THICKNESS => Ok(value),
         _ => Err(format!(
-            "the thickness must be a number of millimetres, like `6mm` or `5.5mm`, but found `{text}mm`"
+            "the thickness must be a number of millimetres, like `6mm` or `5.5mm`, but found `{field}`"
         )),
     }
 }
@@ -323,6 +331,41 @@ mod tests {
             .unwrap();
         let names: Vec<&str> = job.parts.iter().map(|part| part.name.as_str()).collect();
         assert_eq!(names, ["Shelf 2", "2nd shelf", "No. 3"]);
+    }
+
+    #[test]
+    fn capitals_do_not_matter_in_the_fixed_words() {
+        let job = parse(
+            "KERF, 4\n\
+             Sheet, 2440, 1220, Buy, 18MM\n\
+             SHEET, 1200, 600, 6 Mm\n\
+             Part, Side Panel, 720, 560, GRAIN, 18mm\n\
+             part, back, 700, 500, 6mM\n",
+        )
+        .unwrap();
+
+        assert_eq!(job.kerf, 4);
+        assert_eq!(job.sheets[0].supply, Supply::Buy);
+        assert_eq!(job.sheets[0].thickness, Some(18.0));
+        assert_eq!(job.sheets[1].thickness, Some(6.0));
+        assert!(job.parts[0].keep_grain);
+        assert_eq!(job.parts[1].thickness, Some(6.0));
+
+        // Names are kept exactly as typed.
+        assert_eq!(job.parts[0].name, "Side Panel");
+        assert_eq!(job.parts[1].name, "back");
+    }
+
+    #[test]
+    fn a_mistyped_word_is_quoted_as_it_was_typed() {
+        assert_eq!(
+            error_for("Shet, 2440, 1220"),
+            "line 1: expected `kerf`, `sheet` or `part` before the first comma, but found `Shet`"
+        );
+        assert_eq!(
+            error_for("sheet, 2440, 1220, Thin MM"),
+            "line 1: the thickness must be a number of millimetres, like `6mm` or `5.5mm`, but found `Thin MM`"
+        );
     }
 
     #[test]
