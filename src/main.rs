@@ -20,7 +20,7 @@ mod layout;
 use std::fs;
 use std::path::PathBuf;
 
-use input::Job;
+use input::{Job, Supply};
 use layout::{Layout, Piece, tally};
 
 fn main() {
@@ -75,14 +75,40 @@ fn run() -> Result<(), String> {
 fn summarise(job: &Job, layout: &Layout) -> Vec<String> {
     let mut lines = Vec::new();
 
-    let sheets_in_stock: u32 = job.sheets.iter().map(|sheet| sheet.count).sum();
+    // What to buy, when the job file asks for that to be worked out.
+    if job.sheets.iter().any(|sheet| sheet.supply == Supply::Buy) {
+        let bought = layout.sheets.iter().filter(|sheet| sheet.bought);
+        let to_buy: Vec<String> =
+            tally(bought.map(|sheet| format!("{} × {} mm", sheet.length, sheet.width)))
+                .into_iter()
+                .map(|(count, size)| format!("{count} of {size}"))
+                .collect();
+        if to_buy.is_empty() {
+            lines.push("Sheets to buy: none.".to_string());
+        } else {
+            lines.push(format!("Sheets to buy: {}.", to_buy.join(", ")));
+        }
+    }
+
+    // How many of the sheets you already have get cut.
+    let mut sheets_in_stock = 0;
+    for sheet in &job.sheets {
+        if let Supply::InStock(count) = sheet.supply {
+            sheets_in_stock += count;
+        }
+    }
+    if sheets_in_stock > 0 {
+        let used = layout.sheets.iter().filter(|sheet| !sheet.bought).count();
+        lines.push(format!(
+            "Sheets used from the ones you have: {used} of {sheets_in_stock}."
+        ));
+    }
+
     let sheet_area = layout.sheet_area();
     let placed_area = layout.placed_area();
     if sheet_area > 0 {
         lines.push(format!(
-            "Sheets used: {} of {}. The parts take up {:.2} m² of their {:.2} m² ({}%).",
-            layout.sheets.len(),
-            sheets_in_stock,
+            "The parts take up {:.2} m² of the {:.2} m² in those sheets ({}%).",
             square_metres(placed_area),
             square_metres(sheet_area),
             placed_area * 100 / sheet_area,
@@ -115,4 +141,56 @@ fn summarise(job: &Job, layout: &Layout) -> Vec<String> {
 
 fn square_metres(square_millimetres: u64) -> f64 {
     square_millimetres as f64 / 1_000_000.0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn summary_for(job_text: &str) -> Vec<String> {
+        let job = input::parse(job_text).unwrap();
+        summarise(&job, &layout::best_layout(&job))
+    }
+
+    #[test]
+    fn says_how_many_sheets_to_buy() {
+        let summary = summary_for("sheet, 2440, 1220, buy\npart, Panel, 1200, 1200, 5");
+        assert_eq!(
+            summary,
+            [
+                "Sheets to buy: 3 of 2440 × 1220 mm.",
+                "The parts take up 7.20 m² of the 8.93 m² in those sheets (80%).",
+                "The largest offcut is 1237 × 1220 mm.",
+            ]
+        );
+    }
+
+    #[test]
+    fn counts_bought_sheets_and_your_own_separately() {
+        let summary = summary_for(
+            "sheet, 2440, 1220, buy\nsheet, 1220, 1220, 2\npart, Panel, 1200, 1200, 4\npart, Giant, 3000, 400",
+        );
+        assert_eq!(summary[0], "Sheets to buy: 1 of 2440 × 1220 mm.");
+        assert_eq!(summary[1], "Sheets used from the ones you have: 2 of 2.");
+        assert_eq!(
+            summary.last().unwrap(),
+            "NOT CUT: 1 × Giant (3000 × 400), too big for any of your sheets."
+        );
+    }
+
+    #[test]
+    fn without_a_buy_line_nothing_is_said_about_buying() {
+        let summary =
+            summary_for("sheet, 1200, 600\nsheet, 2440, 1220, 2\npart, Shelf, 500, 300, 2");
+        assert_eq!(summary[0], "Sheets used from the ones you have: 1 of 3.");
+        assert!(!summary.iter().any(|line| line.contains("buy")));
+    }
+
+    #[test]
+    fn says_when_nothing_needs_buying() {
+        let summary =
+            summary_for("sheet, 2440, 1220, buy\nsheet, 1200, 600\npart, Shelf, 500, 300, 2");
+        assert_eq!(summary[0], "Sheets to buy: none.");
+        assert_eq!(summary[1], "Sheets used from the ones you have: 1 of 1.");
+    }
 }

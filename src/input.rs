@@ -4,7 +4,8 @@
 //!
 //! ```text
 //! kerf,  3
-//! sheet, 2440, 1220, 2
+//! sheet, 2440, 1220, buy
+//! sheet, 1200, 600,  2
 //! part,  Side, 720, 560, 2, grain
 //! ```
 
@@ -17,12 +18,21 @@ const MAX_KERF: u32 = 50;
 const MAX_SIZE: u32 = 100_000;
 const MAX_COUNT: u32 = 10_000;
 
-/// One kind of sheet you have. All sizes are whole millimetres.
+/// One kind of sheet to cut the parts from. All sizes are whole millimetres.
 pub struct SheetSpec {
     /// The side that runs along the grain.
     pub length: u32,
     pub width: u32,
-    pub count: u32,
+    pub supply: Supply,
+}
+
+/// How many sheets of one kind there are.
+#[derive(Debug, PartialEq)]
+pub enum Supply {
+    /// You already have this many.
+    InStock(u32),
+    /// You will buy however many the job turns out to need.
+    Buy,
 }
 
 /// One kind of part you need.
@@ -80,7 +90,10 @@ fn parse_line(line: &str, job: &mut Job) -> Result<(), String> {
         ["sheet", length, width, rest @ ..] => job.sheets.push(SheetSpec {
             length: number(length, "the length", 1, MAX_SIZE)?,
             width: number(width, "the width", 1, MAX_SIZE)?,
-            count: count(rest)?,
+            supply: match rest {
+                ["buy"] => Supply::Buy,
+                _ => Supply::InStock(count(rest)?),
+            },
         }),
 
         ["part", name, length, width, rest @ ..] => {
@@ -102,7 +115,11 @@ fn parse_line(line: &str, job: &mut Job) -> Result<(), String> {
         }
 
         ["kerf", ..] => return Err("write the kerf like `kerf, 3`".to_string()),
-        ["sheet", ..] => return Err("write a sheet like `sheet, 2440, 1220, 2`".to_string()),
+        ["sheet", ..] => {
+            return Err(
+                "write a sheet like `sheet, 2440, 1220, 2` or `sheet, 2440, 1220, buy`".to_string(),
+            );
+        }
         ["part", ..] => return Err("write a part like `part, Shelf, 560, 400, 2`".to_string()),
         [other, ..] => {
             return Err(format!(
@@ -145,6 +162,7 @@ mod tests {
              kerf, 4\n\
              sheet, 2440, 1220, 2\n\
              sheet, 1200, 600   # an offcut\n\
+             sheet, 1220, 610, buy\n\
              \n\
              part, Side panel, 720, 560, 2, grain\n\
              part, Shelf, 560, 400, 3\n\
@@ -158,9 +176,16 @@ mod tests {
         let sheets: Vec<_> = job
             .sheets
             .iter()
-            .map(|s| (s.length, s.width, s.count))
+            .map(|s| (s.length, s.width, &s.supply))
             .collect();
-        assert_eq!(sheets, [(2440, 1220, 2), (1200, 600, 1)]);
+        assert_eq!(
+            sheets,
+            [
+                (2440, 1220, &Supply::InStock(2)),
+                (1200, 600, &Supply::InStock(1)),
+                (1220, 610, &Supply::Buy),
+            ]
+        );
 
         let parts: Vec<_> = job
             .parts
@@ -208,6 +233,14 @@ mod tests {
             (
                 "kerf, 3.2",
                 "line 3: the kerf must be a whole number, but found `3.2`",
+            ),
+            (
+                "sheet, 2440",
+                "line 3: write a sheet like `sheet, 2440, 1220, 2` or `sheet, 2440, 1220, buy`",
+            ),
+            (
+                "sheet, 2440, 1220, lots",
+                "line 3: the count must be a whole number, but found `lots`",
             ),
             (
                 "part, Shelf, 560",

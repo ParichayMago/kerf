@@ -15,9 +15,9 @@
 //! There are many reasonable ways to choose the order of the parts, which
 //! free rectangle to use and which of the two cuts to make first. No single
 //! choice is best for every job, so `best_layout` tries every combination
-//! and keeps the layout that wastes least.
+//! and keeps the layout that needs the fewest sheets bought and wastes least.
 
-use crate::input::Job;
+use crate::input::{Job, Supply};
 
 /// A rectangle on a sheet, in millimetres. `x` runs along the sheet's length
 /// and `y` across its width, both measured from the top-left corner.
@@ -94,6 +94,8 @@ pub struct Cut {
 pub struct SheetLayout {
     pub length: u32,
     pub width: u32,
+    /// True for a sheet that has to be bought, false for one you have.
+    pub bought: bool,
     pub placed: Vec<Placed>,
     /// The saw cuts, in the order to make them.
     pub cuts: Vec<Cut>,
@@ -114,6 +116,15 @@ impl Layout {
     pub fn sheet_area(&self) -> u64 {
         self.sheets
             .iter()
+            .map(|sheet| sheet.length as u64 * sheet.width as u64)
+            .sum()
+    }
+
+    /// The total area of the sheets that have to be bought.
+    fn bought_area(&self) -> u64 {
+        self.sheets
+            .iter()
+            .filter(|sheet| sheet.bought)
             .map(|sheet| sheet.length as u64 * sheet.width as u64)
             .sum()
     }
@@ -145,6 +156,10 @@ impl Layout {
         // Most important: leave out as little as possible.
         if self.unplaced_area() != other.unplaced_area() {
             return self.unplaced_area() < other.unplaced_area();
+        }
+        // Then: buy as little as possible.
+        if self.bought_area() != other.bought_area() {
+            return self.bought_area() < other.bought_area();
         }
         // Then: cut into as little sheet material as possible.
         if self.sheet_area() != other.sheet_area() {
@@ -213,13 +228,31 @@ enum SheetOrder {
     SmallestFirst,
 }
 
-/// One combination of the four choices above.
+/// One combination of the choices above.
 #[derive(Clone, Copy, Debug)]
 struct Strategy {
     piece_order: PieceOrder,
     fit_rule: FitRule,
     cut_rule: CutRule,
     sheet_order: SheetOrder,
+    /// Whether to use up the sheets you have before starting on bought ones,
+    /// whatever their sizes. Usually that saves money, but not when a job
+    /// would fit on one bought sheet and this rule cuts into a spare as well.
+    own_sheets_first: bool,
+}
+
+/// One sheet that is available to cut.
+#[derive(Clone, Copy, Debug)]
+struct StockSheet {
+    length: u32,
+    width: u32,
+    bought: bool,
+}
+
+impl StockSheet {
+    fn area(&self) -> u64 {
+        self.length as u64 * self.width as u64
+    }
 }
 
 /// A place a piece could go: which sheet, which free rectangle on it, and
@@ -230,7 +263,7 @@ struct Spot {
     turned: bool,
 }
 
-/// Tries every strategy and returns the layout that wastes least.
+/// Tries every strategy and returns the best layout found.
 pub fn best_layout(job: &Job) -> Layout {
     // Write out every single piece and every single sheet.
     let mut pieces = Vec::new();
@@ -246,8 +279,18 @@ pub fn best_layout(job: &Job) -> Layout {
     }
     let mut stock = Vec::new();
     for sheet in &job.sheets {
-        for _ in 0..sheet.count {
-            stock.push((sheet.length, sheet.width));
+        let (count, bought) = match sheet.supply {
+            Supply::InStock(count) => (count as usize, false),
+            // One sheet per piece is the most a job could ever need, so
+            // offering that many is the same as offering an endless supply.
+            Supply::Buy => (pieces.len(), true),
+        };
+        for _ in 0..count {
+            stock.push(StockSheet {
+                length: sheet.length,
+                width: sheet.width,
+                bought,
+            });
         }
     }
 
@@ -273,12 +316,15 @@ fn all_strategies() -> Vec<Strategy> {
         for fit_rule in [Area, SmallGap, LargeGap] {
             for cut_rule in [DownFirst, AlongFirst, FavourBigGap, FavourSmallGap] {
                 for sheet_order in [LargestFirst, SmallestFirst] {
-                    strategies.push(Strategy {
-                        piece_order,
-                        fit_rule,
-                        cut_rule,
-                        sheet_order,
-                    });
+                    for own_sheets_first in [true, false] {
+                        strategies.push(Strategy {
+                            piece_order,
+                            fit_rule,
+                            cut_rule,
+                            sheet_order,
+                            own_sheets_first,
+                        });
+                    }
                 }
             }
         }
@@ -287,7 +333,7 @@ fn all_strategies() -> Vec<Strategy> {
 }
 
 /// Builds one layout by following one strategy.
-fn pack(pieces: &[Piece], stock: &[(u32, u32)], kerf: u32, strategy: Strategy) -> Layout {
+fn pack(pieces: &[Piece], stock: &[StockSheet], kerf: u32, strategy: Strategy) -> Layout {
     // Sort copies, so the caller's lists stay as they were for the next strategy.
     // Comparing b with a (instead of a with b) sorts biggest first.
     let mut pieces = pieces.to_vec();
@@ -305,10 +351,17 @@ fn pack(pieces: &[Piece], stock: &[(u32, u32)], kerf: u32, strategy: Strategy) -
 
     let mut stock = stock.to_vec();
     stock.sort_by(|a, b| {
-        let area = |sheet: &(u32, u32)| sheet.0 as u64 * sheet.1 as u64;
-        match strategy.sheet_order {
-            SheetOrder::LargestFirst => area(b).cmp(&area(a)),
-            SheetOrder::SmallestFirst => area(a).cmp(&area(b)),
+        let by_size = match strategy.sheet_order {
+            SheetOrder::LargestFirst => b.area().cmp(&a.area()),
+            SheetOrder::SmallestFirst => a.area().cmp(&b.area()),
+        };
+        // `false` sorts before `true`, so this puts your own sheets first.
+        let own_first = a.bought.cmp(&b.bought);
+        // `then` uses the second comparison only to settle ties in the first.
+        if strategy.own_sheets_first {
+            own_first.then(by_size)
+        } else {
+            by_size.then(own_first)
         }
     });
 
@@ -325,10 +378,9 @@ fn pack(pieces: &[Piece], stock: &[(u32, u32)], kerf: u32, strategy: Strategy) -
         if spot.is_none() {
             let big_enough = stock
                 .iter()
-                .position(|&(length, width)| piece.fits_sheet(length, width));
+                .position(|sheet| piece.fits_sheet(sheet.length, sheet.width));
             if let Some(index) = big_enough {
-                let (length, width) = stock.remove(index);
-                layout.sheets.push(SheetLayout::new(length, width));
+                layout.sheets.push(SheetLayout::new(stock.remove(index)));
                 spot = find_best_spot(&layout.sheets, &piece, strategy.fit_rule);
             }
         }
@@ -387,17 +439,18 @@ fn find_best_spot(sheets: &[SheetLayout], piece: &Piece, rule: FitRule) -> Optio
 
 impl SheetLayout {
     /// A fresh sheet: nothing placed, and the whole sheet is free.
-    fn new(length: u32, width: u32) -> SheetLayout {
+    fn new(sheet: StockSheet) -> SheetLayout {
         SheetLayout {
-            length,
-            width,
+            length: sheet.length,
+            width: sheet.width,
+            bought: sheet.bought,
             placed: Vec::new(),
             cuts: Vec::new(),
             offcuts: vec![Rect {
                 x: 0,
                 y: 0,
-                w: length,
-                h: width,
+                w: sheet.length,
+                h: sheet.width,
             }],
         }
     }
@@ -689,6 +742,74 @@ mod tests {
         assert_eq!(kept.unplaced.len(), 1);
     }
 
+    /// Lists the sheets a layout cuts as (length, width, bought), sorted so
+    /// the order the sheets were started in does not matter.
+    fn sheets_cut(layout: &Layout) -> Vec<(u32, u32, bool)> {
+        let mut sheets: Vec<_> = layout
+            .sheets
+            .iter()
+            .map(|sheet| (sheet.length, sheet.width, sheet.bought))
+            .collect();
+        sheets.sort();
+        sheets
+    }
+
+    #[test]
+    fn buy_works_out_how_many_sheets_are_needed() {
+        // Two 1200 mm squares fit on a sheet, so five of them need three sheets.
+        let layout = layout_for("sheet, 2440, 1220, buy\npart, Panel, 1200, 1200, 5");
+        assert!(layout.unplaced.is_empty());
+        assert_eq!(sheets_cut(&layout), [(2440, 1220, true); 3]);
+        check(&layout, 3, 5);
+    }
+
+    #[test]
+    fn sheets_you_have_are_used_before_buying_more() {
+        let same_size =
+            layout_for("sheet, 2440, 1220, 1\nsheet, 2440, 1220, buy\npart, Panel, 1200, 1200, 5");
+        assert_eq!(
+            sheets_cut(&same_size),
+            [(2440, 1220, false), (2440, 1220, true), (2440, 1220, true)]
+        );
+
+        // The sheet in the garage is used first even though it is neither
+        // the largest nor the smallest on offer.
+        let middle_size = layout_for(
+            "sheet, 3000, 1220, buy\nsheet, 2440, 1220, 1\nsheet, 1220, 1220, buy\n\
+             part, Panel, 1200, 1200, 3",
+        );
+        assert_eq!(
+            sheets_cut(&middle_size),
+            [(1220, 1220, true), (2440, 1220, false)]
+        );
+    }
+
+    #[test]
+    fn nothing_is_bought_when_the_sheets_you_have_are_enough() {
+        let layout =
+            layout_for("sheet, 2440, 1220, buy\nsheet, 1200, 600\npart, Shelf, 500, 300, 2");
+        assert_eq!(sheets_cut(&layout), [(1200, 600, false)]);
+    }
+
+    #[test]
+    fn a_spare_sheet_is_left_alone_when_using_it_would_not_save_buying_one() {
+        // The big panel forces a bought sheet, which then has room for the shelf too.
+        let layout = layout_for(
+            "sheet, 2440, 1220, buy\nsheet, 1200, 600\npart, Panel, 2000, 1000\npart, Shelf, 500, 150",
+        );
+        assert!(layout.unplaced.is_empty());
+        assert_eq!(sheets_cut(&layout), [(2440, 1220, true)]);
+    }
+
+    #[test]
+    fn a_part_too_big_for_the_sheets_on_sale_is_still_reported() {
+        let layout =
+            layout_for("sheet, 2440, 1220, buy\npart, Giant, 3000, 400\npart, Shelf, 600, 400");
+        assert_eq!(layout.unplaced.len(), 1);
+        assert_eq!(layout.unplaced[0].name, "Giant");
+        assert_eq!(sheets_cut(&layout), [(2440, 1220, true)]);
+    }
+
     #[test]
     fn the_smallest_sheet_that_does_the_job_is_used() {
         let layout = layout_for("sheet, 2440, 1220\nsheet, 1200, 600\npart, Shelf, 500, 300, 2");
@@ -735,10 +856,15 @@ mod tests {
 
         for _ in 0..40 {
             let kerf = random(6);
+            let sheet = |length, width, bought| StockSheet {
+                length,
+                width,
+                bought,
+            };
             let stock = [
-                (2440, 1220),
-                (2440, 1220),
-                (1200 + random(400), 500 + random(300)),
+                sheet(2440, 1220, false),
+                sheet(2440, 1220, true),
+                sheet(1200 + random(400), 500 + random(300), false),
             ];
             let pieces: Vec<Piece> = (0..5 + random(30))
                 .map(|number| Piece {

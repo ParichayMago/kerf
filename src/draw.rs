@@ -53,10 +53,11 @@ pub fn page(layout: &Layout, summary: &[String]) -> String {
 
     for (index, sheet) in layout.sheets.iter().enumerate() {
         html.push_str(&format!(
-            "<section>\n<h2>Sheet {}: {} × {}</h2>\n",
+            "<section>\n<h2>Sheet {}: {} × {}{}</h2>\n",
             index + 1,
             sheet.length,
-            sheet.width
+            sheet.width,
+            if sheet.bought { " (to buy)" } else { "" },
         ));
         html.push_str(&drawing(sheet, longest));
 
@@ -215,6 +216,19 @@ mod tests {
     use super::*;
     use crate::input;
     use crate::layout::best_layout;
+
+    #[test]
+    fn sheets_to_buy_are_marked() {
+        let job = input::parse(
+            "sheet, 1000, 500, buy\nsheet, 600, 300\npart, Top, 900, 400\npart, Rail, 550, 250",
+        )
+        .unwrap();
+        let html = page(&best_layout(&job), &[]);
+
+        assert_eq!(html.matches("<h2>").count(), 2);
+        assert!(html.contains(": 1000 × 500 (to buy)</h2>"));
+        assert!(html.contains(": 600 × 300</h2>"));
+    }
 
     #[test]
     fn page_shows_every_sheet_part_and_cut() {

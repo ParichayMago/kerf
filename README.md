@@ -11,8 +11,8 @@ Write the job in a text file (see [examples/cabinet.txt](examples/cabinet.txt)):
 ```text
 kerf, 3
 
-# sheet, length, width, how many you have
-sheet, 2440, 1220, 3
+# sheet, length, width, how many you have (or "buy")
+sheet, 2440, 1220, buy
 sheet, 1200, 600
 
 # part, name, length, width, how many you need
@@ -36,6 +36,9 @@ To choose where the page goes, give a second file name.
 - Every size is in whole millimetres. If your blade is 3.2 mm, write `kerf, 4`.
 - Leave out the `kerf` line and 3 mm is used.
 - "How many" is optional and means 1 when left out.
+- Write `buy` as a sheet's "how many" when you have not bought it yet. The
+  program then works out how many of that sheet the job needs and tells you.
+  Sheets you already have are used first whenever that means buying less.
 - Length is the direction of the grain, for sheets and parts alike. Parts may
   be turned sideways to save material unless the line ends in `grain`.
 - Anything after a `#` is ignored.
@@ -47,6 +50,7 @@ To choose where the page goes, give a second file name.
   edge, so make them in the numbered order: each one cuts a piece that the
   earlier cuts have already freed.
 - Dashed rectangles are offcuts, with their sizes.
+- Sheets you still have to buy are marked "(to buy)".
 - Parts that could not be fitted are listed in red at the top of the page.
 
 ## How the code is laid out
@@ -60,5 +64,6 @@ To choose where the page goes, give a second file name.
 `cargo test` runs the tests, which sit at the bottom of each file.
 
 The layout is a good one, not a guaranteed best one: finding the true minimum
-is too slow for more than a handful of parts, so the program tries 96
-sensible ways of placing the parts and keeps the best result.
+is too slow for more than a handful of parts, so the program tries 192
+sensible ways of placing the parts and keeps the best result. The same goes
+for the number of sheets to buy: it is what the best layout found needs.

@@ -5,7 +5,8 @@
 kerf, 3
 
 # sheet, length, width, how many you have
-sheet, 2440, 1220, 3
+# Write "buy" instead of a number and the program works out how many you need.
+sheet, 2440, 1220, buy
 sheet, 1200, 600          # an offcut left from the last job
 
 # part, name, length, width, how many you need
