@@ -1,0 +1,19 @@
+# Two base cabinets from 18 mm plywood.
+# Every size is in whole millimetres. Anything after a # is ignored.
+
+# The width of the saw blade. Round up if yours is between sizes.
+kerf, 3
+
+# sheet, length, width, how many you have
+sheet, 2440, 1220, 3
+sheet, 1200, 600          # an offcut left from the last job
+
+# part, name, length, width, how many you need
+# Add "grain" to stop a part being turned sideways on the sheet.
+part, Side,         720, 560, 4, grain
+part, Bottom,       564, 560, 2
+part, Shelf,        562, 540, 4
+part, Top rail,     564, 100, 4
+part, Door,         715, 297, 4, grain
+part, Drawer front, 597, 140, 3, grain
+part, Kickboard,   1200, 100

@@ -1,1 +1,64 @@
 # kerf
+
+Works out how to cut plywood sheets into the parts you need, wasting as little
+as it can, and draws a cutting diagram for each sheet. The width of the saw
+blade (the kerf) is counted for every cut.
+
+## Using it
+
+Write the job in a text file (see [examples/cabinet.txt](examples/cabinet.txt)):
+
+```text
+kerf, 3
+
+# sheet, length, width, how many you have
+sheet, 2440, 1220, 3
+sheet, 1200, 600
+
+# part, name, length, width, how many you need
+part, Side,     720, 560, 4, grain
+part, Shelf,    562, 540, 4
+part, Top rail, 564, 100, 4
+```
+
+Then run:
+
+```text
+cargo run -- examples/cabinet.txt
+```
+
+This writes `examples/cabinet.html` next to the job file. Open it in a web
+browser to see the diagrams, and print it from there to take to the garage.
+To choose where the page goes, give a second file name.
+
+## The job file
+
+- Every size is in whole millimetres. If your blade is 3.2 mm, write `kerf, 4`.
+- Leave out the `kerf` line and 3 mm is used.
+- "How many" is optional and means 1 when left out.
+- Length is the direction of the grain, for sheets and parts alike. Parts may
+  be turned sideways to save material unless the line ends in `grain`.
+- Anything after a `#` is ignored.
+
+## Reading the diagrams
+
+- Each part shows its name and size.
+- Red lines are saw cuts. Every cut runs straight across a piece from edge to
+  edge, so make them in the numbered order: each one cuts a piece that the
+  earlier cuts have already freed.
+- Dashed rectangles are offcuts, with their sizes.
+- Parts that could not be fitted are listed in red at the top of the page.
+
+## How the code is laid out
+
+- `src/main.rs` reads the command line and ties the rest together.
+- `src/input.rs` reads the job file.
+- `src/layout.rs` decides where each part goes. Start with the comment at the
+  top of that file.
+- `src/draw.rs` writes the page of diagrams.
+
+`cargo test` runs the tests, which sit at the bottom of each file.
+
+The layout is a good one, not a guaranteed best one: finding the true minimum
+is too slow for more than a handful of parts, so the program tries 96
+sensible ways of placing the parts and keeps the best result.

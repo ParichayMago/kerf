@@ -1,0 +1,8 @@
+[package]
+name = "kerf"
+version = "0.1.0"
+edition = "2024"
+description = "Works out how to cut plywood sheets into the parts you need"
+
+# No dependencies: everything here uses only Rust's standard library.
+[dependencies]
