@@ -17,7 +17,9 @@
 //!
 //! 1. Every sheet starts as one free rectangle. A new sheet is trimmed first:
 //!    one cut along its top edge and one across its left end take off the
-//!    factory edges, and the free rectangle is what lies inside those cuts.
+//!    factory edges there. The free rectangle lies inside those cuts and
+//!    stops just as far short of the other two edges, so that no part is
+//!    left with a factory edge.
 //! 2. A part goes into the top-left corner of a free rectangle.
 //! 3. Two straight cuts release the part. What remains is two smaller free
 //!    rectangles, one to the right of the part and one below it. Each starts
@@ -240,7 +242,10 @@ pub struct SheetLayout {
     /// the rest.
     pub cuts: Vec<Cut>,
     /// The free rectangles. While the layout is being built this is the space
-    /// still available; afterwards it is the offcuts you get to keep.
+    /// still available; afterwards it is the offcuts you get to keep. On a
+    /// trimmed sheet an offcut that lies along the bottom edge or the right
+    /// end comes off the saw with the band of factory edge still on it. That
+    /// band is not counted here: the rectangle is the clean wood.
     pub offcuts: Vec<Rect>,
     /// What each free rectangle is, in the same order as `offcuts`.
     stages: Vec<Stage>,
@@ -451,7 +456,8 @@ struct StockSheet {
     thickness: Option<f64>,
     bought: bool,
     /// How much is trimmed off one long edge and one end before anything
-    /// else is cut. Always less than the length and the width.
+    /// else is cut, and how far parts stay away from the other two edges.
+    /// Always less than half the length and half the width.
     trim: u32,
 }
 
@@ -460,9 +466,10 @@ impl StockSheet {
         self.length as u64 * self.width as u64
     }
 
-    /// Whether a piece could go on this sheet once it has been trimmed.
+    /// Whether a piece could go on this sheet without coming within the trim
+    /// of any of its four edges.
     fn has_room_for(&self, piece: &Piece) -> bool {
-        piece.fits_sheet(self.length - self.trim, self.width - self.trim)
+        piece.fits_sheet(self.length - 2 * self.trim, self.width - 2 * self.trim)
     }
 }
 
@@ -832,7 +839,7 @@ impl SheetLayout {
         }
     }
 
-    /// A fresh sheet: nothing placed, and everything inside the trimmed
+    /// A fresh sheet: nothing placed, and everything clear of the factory
     /// edges is free. A sheet that is not trimmed is free all over.
     ///
     /// Trimming is two cuts, made before any other. The first runs the whole
@@ -841,12 +848,19 @@ impl SheetLayout {
     ///
     /// ```text
     ///   +--------------------+
-    ///   +-+------------------+     Both cuts are `trim` in from the edge,
-    ///   | |                  |     measured to the side of the blade that
-    ///   | |       free       |     faces the free rectangle. The blade's
-    ///   | |                  |     width comes out of the strip that is
-    ///   +-+------------------+     thrown away.
+    ///   +-+----------------+-+     Both cuts are `trim` in from the edge,
+    ///   | |                : |     measured to the side of the blade that
+    ///   | |      free      : |     faces the free rectangle. The blade's
+    ///   | |                : |     width comes out of the strip that is
+    ///   | +................+ |     thrown away.
+    ///   +-+------------------+
     /// ```
+    ///
+    /// The bottom edge and the right end are not trimmed, so they are still
+    /// factory edges. The free rectangle stops `trim` short of them too, and
+    /// no part ever reaches into that band. It comes away with whatever is
+    /// cut last there: the rip below the last strip, and the cross-cut after
+    /// the last section of each strip.
     fn new(sheet: StockSheet, kerf: u32) -> SheetLayout {
         let trim = sheet.trim;
         // A trim narrower than the blade is turned into sawdust altogether.
@@ -889,8 +903,8 @@ impl SheetLayout {
             offcuts: vec![Rect {
                 x: trim,
                 y: trim,
-                w: sheet.length - trim,
-                h: sheet.width - trim,
+                w: sheet.length - 2 * trim,
+                h: sheet.width - 2 * trim,
             }],
             stages: vec![Stage::Sheet],
             strips: Vec::new(),
@@ -1596,11 +1610,19 @@ mod tests {
                 .map(|placed| placed.rect)
                 .chain(sheet.offcuts.iter().copied())
                 .collect();
+            // Nothing may come within the trim of any edge of the sheet: the
+            // top and the left are sawn off first, and the bottom and the
+            // right are still factory edges.
             let trim = sheet.trim;
+            let clean_right = sheet.length - trim;
+            let clean_bottom = sheet.width - trim;
             for rect in &parts_and_offcuts {
                 assert!(
-                    rect.x >= trim && rect.y >= trim,
-                    "{rect:?} reaches into the {trim} mm trimmed off the top and the left"
+                    rect.x >= trim
+                        && rect.y >= trim
+                        && rect.x + rect.w <= clean_right
+                        && rect.y + rect.h <= clean_bottom,
+                    "{rect:?} comes within {trim} mm of an edge of the sheet"
                 );
             }
 
@@ -1623,18 +1645,52 @@ mod tests {
                 },
             ];
 
-            // Each part, each offcut and each trimming must be one of the
-            // sawn pieces, and there must be no sawn pieces besides those.
-            let expected = parts_and_offcuts
-                .into_iter()
-                .chain(trimmings.into_iter().filter(|strip| strip.area() > 0));
-            for rect in expected {
+            // Each part and each trimming must be one of the sawn pieces.
+            let parts = sheet.placed.iter().map(|placed| placed.rect);
+            let exact = parts.chain(trimmings.into_iter().filter(|strip| strip.area() > 0));
+            for rect in exact {
                 let Some(index) = sawn.iter().position(|piece| *piece == rect) else {
                     panic!("{rect:?} does not come off the saw: {sawn:?}");
                 };
                 sawn.remove(index);
             }
-            assert!(sawn.is_empty(), "pieces nobody asked for: {sawn:?}");
+
+            // So must each offcut, except that one lying along the band of
+            // factory edge at the bottom or the right comes off with that
+            // band still on it.
+            for offcut in &sheet.offcuts {
+                let reaches = |piece_end: u32, offcut_end: u32, clean_end: u32, sheet_end: u32| {
+                    piece_end == offcut_end || (offcut_end == clean_end && piece_end == sheet_end)
+                };
+                let found = sawn.iter().position(|piece| {
+                    (piece.x, piece.y) == (offcut.x, offcut.y)
+                        && reaches(
+                            piece.x + piece.w,
+                            offcut.x + offcut.w,
+                            clean_right,
+                            sheet.length,
+                        )
+                        && reaches(
+                            piece.y + piece.h,
+                            offcut.y + offcut.h,
+                            clean_bottom,
+                            sheet.width,
+                        )
+                });
+                let Some(index) = found else {
+                    panic!("{offcut:?} does not come off the saw: {sawn:?}");
+                };
+                sawn.remove(index);
+            }
+
+            // Whatever else comes off is that band on its own, where the
+            // last part or cut left nothing clean beside it.
+            for piece in &sawn {
+                assert!(
+                    piece.x >= clean_right || piece.y >= clean_bottom,
+                    "a piece nobody asked for: {piece:?}"
+                );
+            }
         }
         assert_eq!(pieces_found, pieces_wanted);
     }
@@ -1959,14 +2015,70 @@ mod tests {
 
     #[test]
     fn the_trim_is_counted_when_fitting_parts() {
-        // Two 600 mm parts, one 3 mm cut and 10 mm of trim need 1213 mm.
-        let fits = layout_for("trim, 10\nsheet, 1213, 510, trim\npart, Shelf, 600, 500, 2");
+        // Two 600 mm parts and one 3 mm cut, with 10 mm kept clear at each
+        // end of the sheet, need 1223 mm.
+        let fits = layout_for("trim, 10\nsheet, 1223, 520, trim\npart, Shelf, 600, 500, 2");
         assert!(fits.unplaced.is_empty());
         check(&fits, 3, 2);
 
-        let one_short = layout_for("trim, 10\nsheet, 1212, 510, trim\npart, Shelf, 600, 500, 2");
+        let one_short = layout_for("trim, 10\nsheet, 1222, 520, trim\npart, Shelf, 600, 500, 2");
         assert_eq!(one_short.unplaced.len(), 1);
         check(&one_short, 3, 2);
+    }
+
+    #[test]
+    fn a_part_never_keeps_a_factory_edge() {
+        // The second Shelf goes as far along the sheet as a part may: it
+        // stops 10 mm short of the far end, and a cut takes that end off.
+        let layout = layout_for("trim, 10\nsheet, 1223, 520, trim\npart, Shelf, 600, 500, 2");
+        let sheet = &layout.sheets[0];
+        let furthest = sheet
+            .placed
+            .iter()
+            .map(|placed| placed.rect.x + placed.rect.w)
+            .max();
+        assert_eq!(furthest, Some(1213));
+        let cut_after_it = Rect {
+            x: 1213,
+            y: 10,
+            w: 3,
+            h: 500,
+        };
+        assert!(sheet.cuts.iter().any(|cut| cut.strip == cut_after_it));
+
+        // The same goes for the far long edge: a rip runs below the Shelves.
+        let rip_below = Rect {
+            x: 10,
+            y: 510,
+            w: 1213,
+            h: 3,
+        };
+        assert!(sheet.cuts.iter().any(|cut| cut.strip == rip_below));
+    }
+
+    #[test]
+    fn the_utility_room_job_keeps_clear_of_factory_edges_when_trimmed() {
+        // With a 10 mm trim, this job used to run a Wall top and a Wall
+        // shelf right up to the far end of their sheets.
+        let text = format!("trim, 10\n{}", include_str!("../examples/utility-room.txt"));
+        let job = input::parse(&text).unwrap();
+        let layout = best_layout(&job);
+
+        assert!(layout.unplaced.is_empty());
+        assert_eq!(sheets_cut(&layout), [(2440, 1220, true); 4]);
+        for sheet in &layout.sheets {
+            for placed in &sheet.placed {
+                let rect = placed.rect;
+                assert!(
+                    rect.x >= 10
+                        && rect.y >= 10
+                        && rect.x + rect.w <= 2430
+                        && rect.y + rect.h <= 1210,
+                    "{placed:?} is within 10 mm of a factory edge"
+                );
+            }
+        }
+        check(&layout, job.kerf, 40);
     }
 
     #[test]

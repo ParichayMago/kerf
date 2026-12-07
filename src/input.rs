@@ -82,6 +82,19 @@ impl Job {
         let new = sheet.supply == Supply::Buy || sheet.says_trim;
         if new { self.trim.unwrap_or(0) } else { 0 }
     }
+
+    /// The length and width left for parts on this sheet. A new sheet has a
+    /// factory edge all round and no part may come within the trim of any of
+    /// them: one long edge and one end are trimmed off first, and a band as
+    /// wide as the trim is left unused along the other two.
+    pub fn room_on(&self, sheet: &SheetSpec) -> (u32, u32) {
+        let trim = self.trim_of(sheet);
+        // `saturating_sub` stops at zero instead of going negative.
+        (
+            sheet.length.saturating_sub(2 * trim),
+            sheet.width.saturating_sub(2 * trim),
+        )
+    }
 }
 
 /// Turns the text of a job file into a `Job`, or explains what is wrong.
@@ -114,11 +127,12 @@ pub fn parse(text: &str) -> Result<Job, String> {
         );
     }
     for sheet in &job.sheets {
-        let trim = job.trim_of(sheet);
-        if trim >= sheet.length || trim >= sheet.width {
+        if let (0, _) | (_, 0) = job.room_on(sheet) {
             return Err(format!(
-                "a trim of {trim} leaves nothing of the {} × {} sheet",
-                sheet.length, sheet.width
+                "keeping {} clear of every edge leaves nothing of the {} × {} sheet",
+                job.trim_of(sheet),
+                sheet.length,
+                sheet.width
             ));
         }
     }
@@ -454,11 +468,20 @@ mod tests {
             "a sheet says `trim`, but no line says how much to trim; add one like `trim, 10`"
         );
         assert_eq!(
-            error_for("trim, 300\nsheet, 1200, 300, buy\npart, Shelf, 560, 200"),
-            "a trim of 300 leaves nothing of the 1200 × 300 sheet"
+            error_for("trim, 150\nsheet, 1200, 300, buy\npart, Shelf, 560, 200"),
+            "keeping 150 clear of every edge leaves nothing of the 1200 × 300 sheet"
         );
         // The same small sheet is fine when it is not one that gets trimmed.
-        assert!(parse("trim, 300\nsheet, 1200, 300\npart, Shelf, 560, 200").is_ok());
+        assert!(parse("trim, 150\nsheet, 1200, 300\npart, Shelf, 560, 200").is_ok());
+    }
+
+    #[test]
+    fn a_trimmed_sheet_has_room_for_parts_only_clear_of_all_four_edges() {
+        let job =
+            parse("trim, 10\nsheet, 2440, 1220, buy\nsheet, 1200, 600\npart, Shelf, 560, 400")
+                .unwrap();
+        assert_eq!(job.room_on(&job.sheets[0]), (2420, 1200));
+        assert_eq!(job.room_on(&job.sheets[1]), (1200, 600));
     }
 
     /// Returns the error message for a job file that should be rejected.

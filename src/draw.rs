@@ -91,8 +91,9 @@ pub fn page(job_name: &str, layout: &Layout, summary: &[String]) -> String {
         // The trimming cuts are the first two on a sheet that has them.
         let trimming = if sheet.trim > 0 {
             format!(
-                "First trim {} mm off the top edge and the left end (cuts 1 and 2).<br>\n",
-                sheet.trim
+                "First trim {trim} mm off the top edge and the left end (cuts 1 and 2). \
+                 No part comes within {trim} mm of the other two edges.<br>\n",
+                trim = sheet.trim
             )
         } else {
             String::new()

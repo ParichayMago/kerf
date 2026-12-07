@@ -49,7 +49,11 @@ job file: `utility-room.txt` prints as "utility-room, sheet 2 of 4". If the page
   say how far in you cut: `trim, 10`. One long edge and one end are trimmed,
   and the parts are laid out inside those two cuts. The 10 mm is measured to
   the edge you keep, so the blade's width comes out of the strip you throw
-  away and a 2440 × 1220 sheet leaves 2430 × 1210 to cut from.
+  away.
+- The other long edge and the far end are not trimmed, but no part is left
+  with a factory edge: parts stay the same 10 mm clear of those two edges,
+  and the last rip and the last cross-cut on each strip take them off. So a
+  2440 × 1220 sheet leaves 2420 × 1200 to cut from.
 - Every sheet to `buy` is trimmed. A sheet you already have is used right up
   to its edges, as an offcut should be, unless its line says `trim`:
   `sheet, 2440, 1220, 2, trim`. Leave out the `trim` line and nothing is
@@ -93,6 +97,10 @@ job file: `utility-room.txt` prints as "utility-room, sheet 2 of 4". If the page
 - On a sheet that gets trimmed, cuts 1 and 2 are the trimming cuts: along the
   top edge of the drawing, then across its left end. The line under the
   drawing says how far in they are. Everything else lies inside them.
+- The grey band along the bottom edge and the right end of a trimmed sheet is
+  the factory edge that is left on. No part reaches into it. An offcut beside
+  it comes off the saw with the band still attached; the size written on the
+  offcut is the clean wood without it.
 - Each sheet has a cutting list with a line for every cut, numbered as on the
   drawing. It gives the size to set and the edge of the piece to measure it
   from: `Rip: 300 from the edge left by cut 3`, or

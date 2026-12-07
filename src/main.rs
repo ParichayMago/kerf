@@ -161,8 +161,8 @@ fn reason_not_cut(job: &Job, piece: &Piece) -> String {
         .iter()
         .any(|sheet| piece.fits_sheet(sheet.length, sheet.width));
     let fits_one = right_thickness.iter().any(|sheet| {
-        let trim = job.trim_of(sheet);
-        piece.fits_sheet(sheet.length - trim, sheet.width - trim)
+        let (length, width) = job.room_on(sheet);
+        piece.fits_sheet(length, width)
     });
 
     if right_thickness.is_empty() {
@@ -170,7 +170,7 @@ fn reason_not_cut(job: &Job, piece: &Piece) -> String {
     } else if !fits_one_untrimmed {
         format!("too big for your {sheets}")
     } else if !fits_one {
-        format!("too big for your {sheets} once their edges are trimmed")
+        format!("too big for your {sheets} without using their factory edges")
     } else {
         format!("no room left on your {sheets}")
     }
@@ -259,11 +259,13 @@ mod tests {
     }
 
     #[test]
-    fn says_when_a_part_only_fits_a_sheet_before_it_is_trimmed() {
-        let summary = summary_for("trim, 10\nsheet, 2440, 1220, buy\npart, Long, 2440, 300");
+    fn says_when_a_part_only_fits_a_sheet_by_using_its_factory_edges() {
+        // 2425 fits between the trimming cut and the far end of the sheet,
+        // but only by running into the last 10 mm before the factory edge.
+        let summary = summary_for("trim, 10\nsheet, 2440, 1220, buy\npart, Long, 2425, 300");
         assert_eq!(
             summary.last().unwrap(),
-            "NOT CUT: 1 × Long (2440 × 300), too big for your sheets once their edges are trimmed."
+            "NOT CUT: 1 × Long (2425 × 300), too big for your sheets without using their factory edges."
         );
     }
 

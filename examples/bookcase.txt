@@ -3,7 +3,8 @@ kerf, 3
 
 # New sheets come with chipped, out-of-square edges. Before anything else,
 # one cut along a long edge and one across an end take them off, 10 mm in.
-# The parts are laid out inside those two cuts.
+# The parts are laid out inside those two cuts, and just as far clear of the
+# other two edges, so that no part keeps a factory edge.
 trim, 10
 
 # A thickness is a number with "mm" after it. A part is only cut from
