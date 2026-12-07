@@ -558,13 +558,14 @@ mod tests {
 
     #[test]
     fn only_offcuts_with_room_for_readable_writing_are_labelled() {
-        // The part leaves a 497 × 320 offcut beside it and a 500 × 17 sliver below.
+        // The part leaves a 497 × 300 offcut beside it and a 1000 × 17 sliver
+        // below, where the rip runs the whole length of the sheet.
         let job = input::parse("sheet, 1000, 320\npart, Top, 500, 300").unwrap();
         let svg = drawing(&best_layout(&job).sheets[0]);
 
         assert_eq!(svg.matches("class=\"offcut\"").count(), 2);
         assert_eq!(svg.matches("class=\"offcut-label\"").count(), 1);
-        assert!(svg.contains(">497 × 320</tspan>"));
+        assert!(svg.contains(">497 × 300</tspan>"));
     }
 
     #[test]

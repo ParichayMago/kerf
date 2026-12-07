@@ -206,7 +206,7 @@ mod tests {
             [
                 "Sheets to buy: 3 of 2440 × 1220 mm.",
                 "The parts take up 7.20 m² of the 8.93 m² in those sheets (80%).",
-                "The largest offcut is 1237 × 1220 mm, on sheet 3.",
+                "The largest offcut is 1237 × 1200 mm, on sheet 3.",
             ]
         );
     }

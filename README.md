@@ -78,6 +78,11 @@ job file: `utility-room.txt` prints as "utility-room, sheet 2 of 4". If the page
 - Red lines are saw cuts. Every cut runs straight across a piece from edge to
   edge, so make them in the numbered order: each one cuts a piece that the
   earlier cuts have already freed.
+- The numbers follow the way a sheet is sawn up. First come the rips, each
+  along the whole length of the sheet, which leave it in strips. Then the
+  strips are cross-cut, one strip after another from the top of the drawing.
+  Last come the short cuts that bring those pieces down to size. Nothing
+  wider than a strip is ever cut across.
 - On a sheet that gets trimmed, cuts 1 and 2 are the trimming cuts: along the
   top edge of the drawing, then across its left end. The line under the
   drawing says how far in they are. Everything else lies inside them.
