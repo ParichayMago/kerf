@@ -80,9 +80,15 @@ job file: `utility-room.txt` prints as "utility-room, sheet 2 of 4". If the page
   earlier cuts have already freed.
 - The numbers follow the way a sheet is sawn up. First come the rips, each
   along the whole length of the sheet, which leave it in strips. Then the
-  strips are cross-cut, one strip after another from the top of the drawing.
-  Last come the short cuts that bring those pieces down to size. Nothing
-  wider than a strip is ever cut across.
+  strips are cross-cut. Last come the short cuts that bring those pieces down
+  to size. Nothing wider than a strip is ever cut across.
+- Cuts that need the same setting come one after the other, so the fence and
+  the stop are set once for each size. Strips of one width lie together, the
+  widest at the top of the drawing, and their rips follow each other. The
+  pieces of every strip run from longest to shortest, and all the pieces of
+  one length are cross-cut, from every strip that has them, before the stop
+  moves to the next length. The last short cuts are grouped by size too, as
+  far as the order of the work allows.
 - On a sheet that gets trimmed, cuts 1 and 2 are the trimming cuts: along the
   top edge of the drawing, then across its left end. The line under the
   drawing says how far in they are. Everything else lies inside them.

@@ -6,9 +6,12 @@
 //!
 //! 1. Rip it into strips. A rip is a cut along the sheet, and every one of
 //!    these runs the sheet's whole length.
-//! 2. Cross-cut each strip into pieces.
-//! 3. Finish the pieces. One that is wider than its part is cut down to
+//! 2. Cross-cut each strip into sections.
+//! 3. Finish the sections. One that is wider than its part is cut down to
 //!    width, and what comes off may hold smaller parts.
+//!
+//! Within each of these, cuts that need the same setting of the fence or the
+//! stop are made one after the other.
 //!
 //! The layout is built the way it will be cut:
 //!
@@ -24,12 +27,12 @@
 //!
 //! Which of the two cuts is made first depends on the free rectangle. See
 //! `Stage`: a rectangle that still has the sheet's full length is ripped, the
-//! rest of a strip is cross-cut, and only a piece already cut from a strip
+//! rest of a strip is cross-cut, and only a section already cut from a strip
 //! can be cut either way.
 //!
 //! There are many reasonable ways to choose the order of the parts, which
-//! free rectangle to use and which way to cut such a piece. No single
-//! choice is best for every job, so `best_layout` works in two steps:
+//! free rectangle to use and which way to cut such a section. No single
+//! choice is best for every job, so `best_layout` works in three steps:
 //!
 //! - First it tries every combination of a few tidy rules, called
 //!   strategies, and keeps the layout that needs the fewest sheets bought
@@ -37,6 +40,9 @@
 //! - Then it improves on that by trial and error: thousands of small random
 //!   changes to the order of the parts and the way they are cut free, each
 //!   one kept only if the layout gets no worse. See `improve`.
+
+use std::cmp::Reverse;
+use std::collections::VecDeque;
 
 use crate::input::{Job, Supply};
 
@@ -100,6 +106,8 @@ impl Piece {
 pub struct Placed {
     pub piece: Piece,
     pub rect: Rect,
+    /// Which section of which strip the piece is cut from.
+    home: Home,
 }
 
 /// One saw cut.
@@ -110,36 +118,37 @@ pub struct Cut {
     /// True when the cut runs across the sheet's width (down the drawing),
     /// false when it runs along the sheet's length.
     pub runs_down: bool,
-    /// Where the cut comes in the sawing of its sheet: cuts are made in the
-    /// order these sort in.
-    turn: Turn,
 }
 
-/// A cut's place in the sawing of its sheet. The order the fields are
-/// written in is the order they are compared in: first the phase, then the
-/// strip, then the place along the strip.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-struct Turn {
-    phase: Phase,
-    /// How far down the sheet the cut's strip starts, so that strips are
-    /// worked through from the top. For a rip, how far down the rip is.
-    strip_top: u32,
-    /// How far along its strip the cut is, or, for a finishing cut, how far
-    /// along the piece it finishes starts.
-    along: u32,
+/// One strip of a sheet: what a rip frees.
+#[derive(Clone, Debug)]
+struct Strip {
+    /// How far down the sheet the strip starts.
+    top: u32,
+    /// How wide the strip is, measured across the sheet. This is what the
+    /// fence is set to for the rip that frees it.
+    width: u32,
+    /// The sections the strip is cross-cut into.
+    sections: Vec<Section>,
 }
 
-/// The phases of sawing up a sheet, in the order they are done.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-enum Phase {
-    /// Taking the factory edges off.
-    Trim,
-    /// Ripping the sheet into strips.
-    Rip,
-    /// Cross-cutting the strips into pieces.
-    CrossCut,
-    /// Cutting those pieces down to the parts.
-    Finish,
+/// One section of a strip: what a cross-cut frees. It holds one part that is
+/// as long as the section, and under that part there may be smaller ones.
+#[derive(Clone, Copy, Debug)]
+struct Section {
+    /// How far along the sheet the section starts.
+    start: u32,
+    /// How long the section is. This is what the stop is set to for the
+    /// cross-cut that frees it.
+    length: u32,
+}
+
+/// Says which section of which strip something is cut from, by their
+/// positions in `SheetLayout::strips` and in that strip's `sections`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Home {
+    strip: usize,
+    section: usize,
 }
 
 /// What a free rectangle is. This decides how a part is cut out of it.
@@ -150,15 +159,28 @@ enum Stage {
     /// is to the right of the part and the rest of the sheet below it.
     Sheet,
     /// It is the rest of a strip: as wide as the strip, and reaching to its
-    /// end. A part put here is cross-cut off first. The rest of the strip is
-    /// to the right of the part, and below the part is what is left of the
-    /// piece just cut off.
-    Strip,
-    /// It is part of a piece that has been cross-cut from a strip. A piece
-    /// like that is small enough to cut either way, so the plan's cut rule
-    /// decides. The two numbers say which piece: how far down the sheet its
-    /// strip starts and how far along the strip the piece starts.
-    Piece { strip_top: u32, start: u32 },
+    /// end. A part put here starts a new section as long as itself, so the
+    /// cross-cut comes first. The rest of the strip is to the right of the
+    /// part, and the rest of the section below it. The number is the strip's
+    /// position in `SheetLayout::strips`.
+    Strip(usize),
+    /// It is part of a section that has been cross-cut from a strip. A
+    /// section is small enough to cut either way, so the plan's cut rule
+    /// decides.
+    Section(Home),
+}
+
+/// A cut that brings a section down to its parts, noted while the layout is
+/// being built.
+#[derive(Clone, Copy, Debug)]
+struct FinishingCut {
+    cut: Cut,
+    /// The section it is made in.
+    home: Home,
+    /// What the fence or the stop is set to for it: the size it leaves the
+    /// part it frees, along the sheet for a cut across and across the sheet
+    /// for a cut along.
+    setting: u32,
 }
 
 /// How one sheet gets cut up.
@@ -175,14 +197,21 @@ pub struct SheetLayout {
     pub trim: u32,
     pub placed: Vec<Placed>,
     /// The saw cuts, in the order to make them: the two trimming cuts on a
-    /// sheet that is trimmed, then every rip, then the cross-cuts strip by
-    /// strip, then the cuts that finish the pieces.
+    /// sheet that is trimmed, then every rip, then every cross-cut of a
+    /// strip, then the cuts that finish the sections. While the layout is
+    /// being built only the trimming cuts are here; `order_the_sawing` adds
+    /// the rest.
     pub cuts: Vec<Cut>,
     /// The free rectangles. While the layout is being built this is the space
     /// still available; afterwards it is the offcuts you get to keep.
     pub offcuts: Vec<Rect>,
     /// What each free rectangle is, in the same order as `offcuts`.
     stages: Vec<Stage>,
+    /// The strips the sheet is ripped into, in the order they were started.
+    strips: Vec<Strip>,
+    /// The finishing cuts, in the order the parts were placed. They wait
+    /// here until `order_the_sawing` moves them into `cuts`.
+    finishing: Vec<FinishingCut>,
 }
 
 /// The finished answer: the sheets to cut, and any pieces that did not fit.
@@ -256,6 +285,17 @@ impl Layout {
         largest
     }
 
+    /// Finishes a layout that `pack` has built: on every sheet, puts equal
+    /// strips and sections together and lists the cuts in the order to make
+    /// them. Which layout is better does not depend on any of that, so it is
+    /// left until the search is over.
+    fn ready_for_the_saw(mut self, kerf: u32) -> Layout {
+        for sheet in &mut self.sheets {
+            sheet.order_the_sawing(kerf);
+        }
+        self
+    }
+
     /// Decides which of two layouts to keep.
     fn is_better_than(&self, other: &Layout) -> bool {
         // Most important: leave out as little as possible.
@@ -322,7 +362,7 @@ enum FitRule {
     LargeGap,
 }
 
-/// Which of the two cuts to make first when a part is cut out of a piece
+/// Which of the two cuts to make first when a part is cut out of a section
 /// that has already been cross-cut from a strip. Before that there is no
 /// choice: see `Stage`. The first cut runs right across the free rectangle,
 /// so it decides which of the two leftovers gets the corner diagonally
@@ -467,7 +507,10 @@ fn best_layout_for_thickness(job: &Job, thickness: Option<f64>) -> Layout {
     let (plan, layout) = best_strategy(&pieces, &stock, job.kerf);
 
     // Step two: improve on that by trial and error.
-    improve(plan, layout, job.kerf)
+    let layout = improve(plan, layout, job.kerf);
+
+    // Step three: list the cuts for the layout that won.
+    layout.ready_for_the_saw(job.kerf)
 }
 
 /// Tries every strategy. Returns the best layout together with the plan that
@@ -660,6 +703,10 @@ impl Plan {
 
 /// Builds one layout by following a plan: takes the pieces in the plan's
 /// order and gives each the snuggest place that is free.
+///
+/// This is done tens of thousands of times in search of a good layout, so it
+/// stops as soon as the layout can be judged. The cuts are not listed yet;
+/// `Layout::ready_for_the_saw` does that for the one layout that is kept.
 fn pack(plan: &Plan, kerf: u32) -> Layout {
     // The sheets not started yet. This is a copy because sheets are taken
     // off it as they are started, and the plan must stay as it is.
@@ -696,13 +743,6 @@ fn pack(plan: &Plan, kerf: u32) -> Layout {
             ),
             None => layout.unplaced.push(piece.clone()),
         }
-    }
-
-    // The cuts were noted down as the parts were placed. Put them in the
-    // order they are made at the saw. Cuts with the same turn, which finish
-    // the same piece, keep the order they were noted in.
-    for sheet in &mut layout.sheets {
-        sheet.cuts.sort_by_key(|cut| cut.turn);
     }
     layout
 }
@@ -777,12 +817,6 @@ impl SheetLayout {
 
         let mut cuts = Vec::new();
         if trim > 0 {
-            // `along` is used here only to keep the two cuts in this order.
-            let turn = |along| Turn {
-                phase: Phase::Trim,
-                strip_top: 0,
-                along,
-            };
             cuts.push(Cut {
                 strip: Rect {
                     x: 0,
@@ -791,7 +825,6 @@ impl SheetLayout {
                     h: blade,
                 },
                 runs_down: false,
-                turn: turn(0),
             });
             cuts.push(Cut {
                 strip: Rect {
@@ -801,7 +834,6 @@ impl SheetLayout {
                     h: sheet.width - trim,
                 },
                 runs_down: true,
-                turn: turn(1),
             });
         }
 
@@ -820,6 +852,8 @@ impl SheetLayout {
                 h: sheet.width - trim,
             }],
             stages: vec![Stage::Sheet],
+            strips: Vec::new(),
+            finishing: Vec::new(),
         }
     }
 
@@ -840,8 +874,8 @@ impl SheetLayout {
     /// With the cut along the sheet made first, `below` runs the full length
     /// and `right` is only as tall as the piece.
     ///
-    /// `rule` chooses between the two only in a piece that has already been
-    /// cross-cut from a strip. See `Stage` for the others.
+    /// `rule` chooses between the two only in a section that has already
+    /// been cross-cut from a strip. See `Stage` for the others.
     fn place(&mut self, piece: Piece, offcut_index: usize, turned: bool, kerf: u32, rule: CutRule) {
         let free = self.offcuts.remove(offcut_index);
         let stage = self.stages.remove(offcut_index);
@@ -851,53 +885,43 @@ impl SheetLayout {
         let gap_right = free.w - w;
         let gap_below = free.h - h;
 
-        let down_first = match stage {
-            Stage::Sheet => false,
-            Stage::Strip => true,
-            Stage::Piece { .. } => match rule {
-                CutRule::DownFirst => true,
-                CutRule::AlongFirst => false,
-                CutRule::FavourBigGap => gap_right > gap_below,
-                CutRule::FavourSmallGap => gap_right <= gap_below,
-            },
-        };
-
-        // When each of the two cuts gets made, and what each leftover is.
-        let cross_cut = Turn {
-            phase: Phase::CrossCut,
-            strip_top: free.y,
-            along: free.x + w,
-        };
-        let (down_turn, along_turn, right_stage, below_stage) = match stage {
+        // Which section the part is cut from, which cut is made first, and
+        // what the two leftovers are.
+        let (home, down_first, right_stage, below_stage) = match stage {
             Stage::Sheet => {
-                let rip = Turn {
-                    phase: Phase::Rip,
-                    strip_top: free.y + h,
-                    along: 0,
-                };
-                (cross_cut, rip, Stage::Strip, Stage::Sheet)
-            }
-            Stage::Strip => {
-                // The cut below the part is the first to finish the piece
-                // that the cross-cut frees.
-                let finish = Turn {
-                    phase: Phase::Finish,
-                    strip_top: free.y,
-                    along: free.x,
-                };
-                let piece_cut_off = Stage::Piece {
-                    strip_top: free.y,
+                let section = Section {
                     start: free.x,
+                    length: w,
                 };
-                (cross_cut, finish, Stage::Strip, piece_cut_off)
+                self.strips.push(Strip {
+                    top: free.y,
+                    width: h,
+                    sections: vec![section],
+                });
+                let strip = self.strips.len() - 1;
+                let home = Home { strip, section: 0 };
+                (home, false, Stage::Strip(strip), Stage::Sheet)
             }
-            Stage::Piece { strip_top, start } => {
-                let finish = Turn {
-                    phase: Phase::Finish,
-                    strip_top,
-                    along: start,
+            Stage::Strip(strip) => {
+                let sections = &mut self.strips[strip].sections;
+                sections.push(Section {
+                    start: free.x,
+                    length: w,
+                });
+                let home = Home {
+                    strip,
+                    section: sections.len() - 1,
                 };
-                (finish, finish, stage, stage)
+                (home, true, Stage::Strip(strip), Stage::Section(home))
+            }
+            Stage::Section(home) => {
+                let down_first = match rule {
+                    CutRule::DownFirst => true,
+                    CutRule::AlongFirst => false,
+                    CutRule::FavourBigGap => gap_right > gap_below,
+                    CutRule::FavourSmallGap => gap_right <= gap_below,
+                };
+                (home, down_first, stage, stage)
             }
         };
 
@@ -908,39 +932,53 @@ impl SheetLayout {
 
         // The blade removes a strip one kerf wide beside the piece. If the gap
         // is narrower than the blade, the cut just trims the gap away.
-        let down_cut = Cut {
-            strip: Rect {
-                x: free.x + w,
-                y: free.y,
-                w: kerf.min(gap_right),
-                h: down_cut_length,
+        let down_cut = FinishingCut {
+            cut: Cut {
+                strip: Rect {
+                    x: free.x + w,
+                    y: free.y,
+                    w: kerf.min(gap_right),
+                    h: down_cut_length,
+                },
+                runs_down: true,
             },
-            runs_down: true,
-            turn: down_turn,
+            home,
+            setting: w,
         };
-        let along_cut = Cut {
-            strip: Rect {
-                x: free.x,
-                y: free.y + h,
-                w: along_cut_length,
-                h: kerf.min(gap_below),
+        let along_cut = FinishingCut {
+            cut: Cut {
+                strip: Rect {
+                    x: free.x,
+                    y: free.y + h,
+                    w: along_cut_length,
+                    h: kerf.min(gap_below),
+                },
+                runs_down: false,
             },
-            runs_down: false,
-            turn: along_turn,
+            home,
+            setting: h,
         };
+
+        // Only the cuts that finish a section are noted here. The rip that
+        // frees a strip and the cross-cut that frees a section are worked
+        // out by `order_the_sawing`, which moves strips and sections about
+        // first. So a part that starts a strip notes neither of its cuts,
+        // and a part that starts a section notes only the cut below it.
+        let is_finishing_down = matches!(stage, Stage::Section(_));
+        let is_finishing_along = !matches!(stage, Stage::Sheet);
 
         // A gap of zero means the piece already reaches that edge: no cut.
         let mut cuts = Vec::new();
-        if gap_right > 0 {
+        if gap_right > 0 && is_finishing_down {
             cuts.push(down_cut);
         }
-        if gap_below > 0 {
+        if gap_below > 0 && is_finishing_along {
             cuts.push(along_cut);
         }
         if !down_first {
             cuts.reverse();
         }
-        self.cuts.extend(cuts);
+        self.finishing.extend(cuts);
 
         // What is left starts on the far side of each cut. `saturating_sub`
         // stops at zero instead of going negative when the gap is thinner
@@ -972,7 +1010,187 @@ impl SheetLayout {
                 w,
                 h,
             },
+            home,
         });
+    }
+
+    /// Gets a sheet ready for the saw once every part has its place: moves
+    /// its strips and sections so that equal ones lie together, then lists
+    /// the cuts in the order to make them.
+    ///
+    /// A rip is set up by the width of its strip, measured from the edge of
+    /// the sheet that the last rip left. A cross-cut is set up by the length
+    /// of its section, measured from the end of the strip that the last
+    /// cross-cut left. So strips of one width have to lie next to each other
+    /// for their rips to share a setting, and the same goes for the sections
+    /// of a strip. Renumbering the cuts would not be enough.
+    ///
+    /// The strips are put widest first down the sheet, and the sections of
+    /// every strip longest first along it. Then the fence and the stop only
+    /// ever move one way, and each size is set up once. Nothing else changes:
+    /// strips and sections take up the same room in any order, and whatever
+    /// was left over at the bottom of the sheet or the end of a strip is
+    /// still there.
+    fn order_the_sawing(&mut self, kerf: u32) {
+        let left = self.trim;
+        let mut rips = Vec::new();
+        // Each cross-cut together with the length of the section it frees.
+        let mut cross_cuts: Vec<(u32, Cut)> = Vec::new();
+
+        // `sort_by_key` keeps equal things in the order they were in, and
+        // `Reverse` turns smallest first into biggest first.
+        let mut strip_order: Vec<usize> = (0..self.strips.len()).collect();
+        strip_order.sort_by_key(|&strip| Reverse(self.strips[strip].width));
+
+        // The strips and sections as they will lie, in the same order as
+        // `self.strips` so that every `Home` still points at the right one.
+        let mut moved_strips = self.strips.clone();
+
+        let mut top = self.trim;
+        for &index in &strip_order {
+            let strip = &mut moved_strips[index];
+            strip.top = top;
+
+            // The rip below the strip. As in `place`, there is none when the
+            // strip reaches the edge, and one that only shaves the edge when
+            // less than a blade's width is left.
+            let gap_below = self.width - (top + strip.width);
+            if gap_below > 0 {
+                rips.push(Cut {
+                    strip: Rect {
+                        x: left,
+                        y: top + strip.width,
+                        w: self.length - left,
+                        h: kerf.min(gap_below),
+                    },
+                    runs_down: false,
+                });
+            }
+
+            let mut section_order: Vec<usize> = (0..strip.sections.len()).collect();
+            section_order.sort_by_key(|&section| Reverse(strip.sections[section].length));
+
+            let mut start = left;
+            for &index in &section_order {
+                let section = &mut strip.sections[index];
+                section.start = start;
+
+                // The cross-cut at the end of the section, on the same terms.
+                let gap_right = self.length - (start + section.length);
+                if gap_right > 0 {
+                    let cut = Cut {
+                        strip: Rect {
+                            x: start + section.length,
+                            y: top,
+                            w: kerf.min(gap_right),
+                            h: strip.width,
+                        },
+                        runs_down: true,
+                    };
+                    cross_cuts.push((section.length, cut));
+                }
+                start += section.length + kerf;
+            }
+            top += strip.width + kerf;
+        }
+
+        // Move everything that belongs to a section along with it.
+        let old_strips = &self.strips;
+        let moved = |rect: Rect, home: Home| {
+            let (old_strip, new_strip) = (&old_strips[home.strip], &moved_strips[home.strip]);
+            let old_section = old_strip.sections[home.section];
+            let new_section = new_strip.sections[home.section];
+            Rect {
+                x: rect.x - old_section.start + new_section.start,
+                y: rect.y - old_strip.top + new_strip.top,
+                ..rect
+            }
+        };
+        for placed in &mut self.placed {
+            placed.rect = moved(placed.rect, placed.home);
+        }
+        for finishing in &mut self.finishing {
+            finishing.cut.strip = moved(finishing.cut.strip, finishing.home);
+        }
+        for (offcut, stage) in self.offcuts.iter_mut().zip(&self.stages) {
+            match *stage {
+                // What is left at the bottom of the sheet stays there.
+                Stage::Sheet => {}
+                // What is left at the end of a strip moves down or up with
+                // the strip and stays at its end.
+                Stage::Strip(strip) => offcut.y = moved_strips[strip].top,
+                Stage::Section(home) => *offcut = moved(*offcut, home),
+            }
+        }
+        self.strips = moved_strips;
+
+        // The rips are already widest strip first. Put the cross-cuts
+        // longest section first; those of one length stay as they were
+        // listed, strip by strip down the sheet. Sections get shorter along
+        // every strip, so each cross-cut still comes after the one before it
+        // on the same strip.
+        cross_cuts.sort_by_key(|&(length, _)| Reverse(length));
+        self.cuts.extend(rips);
+        self.cuts.extend(cross_cuts.into_iter().map(|(_, cut)| cut));
+        self.order_the_finishing_cuts();
+    }
+
+    /// Moves the finishing cuts into `cuts`, with those that share a setting
+    /// one after the other as far as the work allows.
+    ///
+    /// The cuts of one section have to stay in the order they were noted in,
+    /// because each cuts a piece that an earlier one freed. Sections do not
+    /// depend on each other, so their cuts can be mixed freely.
+    fn order_the_finishing_cuts(&mut self) {
+        // One queue of cuts for each section, in the order the sections lie:
+        // down the sheet, then along the strip.
+        let mut queues: Vec<(Home, VecDeque<FinishingCut>)> = Vec::new();
+        for cut in self.finishing.drain(..) {
+            match queues.iter_mut().find(|(home, _)| *home == cut.home) {
+                Some((_, queue)) => queue.push_back(cut),
+                None => queues.push((cut.home, VecDeque::from([cut]))),
+            }
+        }
+        let strips = &self.strips;
+        queues.sort_by_key(|(home, _)| {
+            let strip = &strips[home.strip];
+            (strip.top, strip.sections[home.section].start)
+        });
+        let mut queues: Vec<VecDeque<FinishingCut>> =
+            queues.into_iter().map(|(_, queue)| queue).collect();
+
+        // Two cuts share a setting when they run the same way and leave the
+        // same size.
+        let setup = |cut: &FinishingCut| (cut.cut.runs_down, cut.setting);
+
+        while !queues.is_empty() {
+            // Choose the setting that the most sections are waiting for. Every
+            // queue here has a cut at its front, since empty ones are dropped.
+            let mut chosen = setup(&queues[0][0]);
+            let mut most_waiting = 0;
+            for queue in &queues {
+                let candidate = setup(&queue[0]);
+                let waiting = queues
+                    .iter()
+                    .filter(|other| setup(&other[0]) == candidate)
+                    .count();
+                if waiting > most_waiting {
+                    chosen = candidate;
+                    most_waiting = waiting;
+                }
+            }
+
+            // Make every cut that can be made at that setting: from each
+            // section, as many as come next in its queue.
+            for queue in &mut queues {
+                while queue.front().is_some_and(|cut| setup(cut) == chosen) {
+                    if let Some(cut) = queue.pop_front() {
+                        self.cuts.push(cut.cut);
+                    }
+                }
+            }
+            queues.retain(|queue| !queue.is_empty());
+        }
     }
 }
 
@@ -990,7 +1208,12 @@ mod tests {
     /// cut could not be made: every cut must cross one piece from edge to edge.
     /// Pieces of no size are left out: a cut that only shaves an edge leaves
     /// nothing on that side of the blade.
-    fn saw_up(sheet: &SheetLayout, kerf: u32) -> Vec<Rect> {
+    ///
+    /// Also returns the setting of every cut: how far the blade is from the
+    /// near edge of the piece it cuts, which is where the fence or the stop
+    /// would be.
+    fn saw_up(sheet: &SheetLayout, kerf: u32) -> (Vec<Rect>, Vec<u32>) {
+        let mut settings = Vec::new();
         let mut pieces = vec![Rect {
             x: 0,
             y: 0,
@@ -1066,22 +1289,25 @@ mod tests {
                     number + 1
                 );
             }
+            settings.push(if cut.runs_down { near.w } else { near.h });
             for side in [near, far] {
                 if side.area() > 0 {
                     pieces.push(side);
                 }
             }
         }
-        pieces
+        (pieces, settings)
     }
 
     /// Checks that a sheet is sawn in the order the top of this file sets out:
     /// trimming, then every rip, then the cross-cuts of the strips, then the
-    /// rest. It looks only at where the cuts are, the way you would on the
-    /// drawing.
-    fn check_order_of_cuts(sheet: &SheetLayout) {
+    /// rest, and that the fence and the stop never go back to a setting they
+    /// have left. It looks only at where the cuts are, the way you would on
+    /// the drawing. `settings` is what `saw_up` measured for each cut.
+    fn check_order_of_cuts(sheet: &SheetLayout, settings: &[u32]) {
         let trimming_cuts = if sheet.trim > 0 { 2 } else { 0 };
         let cuts = &sheet.cuts[trimming_cuts..];
+        let settings = &settings[trimming_cuts..];
 
         // A rip runs the whole length of what is left after trimming.
         let full_length = sheet.length - sheet.trim;
@@ -1105,8 +1331,7 @@ mod tests {
         strips.push((top, sheet.width));
 
         // A cross-cut goes right across its strip. Every one of those comes
-        // before the cuts that do not, and they work down the sheet strip by
-        // strip and along each strip from its start.
+        // before the cuts that do not.
         let is_cross_cut =
             |cut: &Cut| cut.runs_down && strips.contains(&(cut.strip.y, cut.strip.y + cut.strip.h));
         let cross_cuts = rest.iter().take_while(|cut| is_cross_cut(cut)).count();
@@ -1115,14 +1340,18 @@ mod tests {
             !finishing.iter().any(is_cross_cut),
             "a strip is cross-cut after a piece is finished: {cuts:?}"
         );
-        let places: Vec<(u32, u32)> = cross_cuts
-            .iter()
-            .map(|cut| (cut.strip.y, cut.strip.x))
-            .collect();
-        assert!(
-            places.is_sorted(),
-            "the cross-cuts jump about between strips: {cuts:?}"
-        );
+
+        // The fence for the rips and the stop for the cross-cuts each move
+        // one way only, from the biggest setting to the smallest, so no
+        // setting is ever needed twice.
+        let (rip_settings, rest) = settings.split_at(rips.len());
+        let cross_cut_settings = &rest[..cross_cuts.len()];
+        for (what, settings) in [("rips", rip_settings), ("cross-cuts", cross_cut_settings)] {
+            assert!(
+                settings.is_sorted_by(|a, b| a >= b),
+                "the {what} go back to a bigger setting: {settings:?}"
+            );
+        }
 
         // No finishing cut may be a long one in disguise: each is made on a
         // piece that the cross-cuts have already freed, so it lies between
@@ -1151,8 +1380,8 @@ mod tests {
         let mut pieces_found = layout.unplaced.len();
 
         for sheet in &layout.sheets {
-            let mut sawn = saw_up(sheet, kerf);
-            check_order_of_cuts(sheet);
+            let (mut sawn, settings) = saw_up(sheet, kerf);
+            check_order_of_cuts(sheet, &settings);
             pieces_found += sheet.placed.len();
 
             for placed in &sheet.placed {
@@ -1329,6 +1558,93 @@ mod tests {
             ]
         );
         check(&layout, 3, 2);
+    }
+
+    /// A sheet without a trim, to be filled by hand with `put`.
+    fn bare_sheet(length: u32, width: u32) -> SheetLayout {
+        let sheet = StockSheet {
+            length,
+            width,
+            thickness: None,
+            bought: false,
+            trim: 0,
+        };
+        SheetLayout::new(sheet, 3)
+    }
+
+    /// Puts a part on a hand-built sheet: in the rest of the strip with the
+    /// given number, or in a new strip when no number is given.
+    fn put(sheet: &mut SheetLayout, strip: Option<usize>, length: u32, width: u32) {
+        let free = sheet
+            .stages
+            .iter()
+            .position(|stage| match (stage, strip) {
+                (Stage::Sheet, None) => true,
+                (Stage::Strip(number), Some(wanted)) => *number == wanted,
+                _ => false,
+            })
+            .expect("there is room left there");
+        let part = Piece {
+            name: format!("{length} by {width}"),
+            length,
+            width,
+            can_turn: false,
+            thickness: None,
+        };
+        sheet.place(part, free, false, 3, CutRule::DownFirst);
+    }
+
+    /// Lists the cuts for a hand-built sheet and returns their settings.
+    fn settings_of(sheet: SheetLayout, parts: usize) -> (Layout, Vec<u32>) {
+        let layout = Layout {
+            sheets: vec![sheet],
+            unplaced: Vec::new(),
+        }
+        .ready_for_the_saw(3);
+        check(&layout, 3, parts);
+        let (_, settings) = saw_up(&layout.sheets[0], 3);
+        (layout, settings)
+    }
+
+    #[test]
+    fn cuts_that_share_a_setting_come_one_after_the_other() {
+        // Strips 300, 300, 290 and 300 wide, in the order the search might
+        // start them, each cross-cut into a mixture of 764 and 762.
+        let mut sheet = bare_sheet(2440, 1220);
+        put(&mut sheet, None, 764, 300);
+        put(&mut sheet, None, 762, 300);
+        put(&mut sheet, None, 762, 290);
+        put(&mut sheet, None, 764, 300);
+        put(&mut sheet, Some(0), 762, 300);
+        put(&mut sheet, Some(1), 764, 300);
+        put(&mut sheet, Some(2), 762, 290);
+        put(&mut sheet, Some(3), 764, 300);
+        let (layout, settings) = settings_of(sheet, 8);
+
+        // Four rips, then eight cross-cuts, each size set up once.
+        assert_eq!(settings[..4], [300, 300, 300, 290]);
+        assert_eq!(settings[4..], [764, 764, 764, 764, 762, 762, 762, 762]);
+
+        // The fence can only stay at 300 if the three 300 mm strips really
+        // lie next to each other, so the 290 mm strip has moved below them.
+        for placed in &layout.sheets[0].placed {
+            let in_last_strip = placed.rect.y == 909;
+            assert_eq!(placed.piece.width == 290, in_last_strip, "{placed:?}");
+        }
+    }
+
+    #[test]
+    fn finishing_cuts_that_share_a_setting_are_made_together() {
+        // One strip. Its second and fourth sections are cut down to 100 wide
+        // and the third, between them, to 200.
+        let mut sheet = bare_sheet(2000, 300);
+        put(&mut sheet, None, 600, 300);
+        put(&mut sheet, Some(0), 500, 100);
+        put(&mut sheet, Some(0), 400, 200);
+        put(&mut sheet, Some(0), 300, 100);
+        let (_, settings) = settings_of(sheet, 4);
+
+        assert_eq!(settings, [600, 500, 400, 300, 100, 100, 200]);
     }
 
     #[test]
@@ -1712,7 +2028,8 @@ mod tests {
     fn every_strategy_gives_a_layout_that_can_be_sawn() {
         for (pieces, stock, kerf) in made_up_jobs(40) {
             for strategy in all_strategies() {
-                let layout = pack(&Plan::new(&pieces, &stock, strategy), kerf);
+                let layout =
+                    pack(&Plan::new(&pieces, &stock, strategy), kerf).ready_for_the_saw(kerf);
                 check(&layout, kerf, pieces.len());
             }
         }
@@ -1722,7 +2039,7 @@ mod tests {
     fn trial_and_error_never_makes_a_layout_worse_and_it_can_still_be_sawn() {
         for (pieces, stock, kerf) in made_up_jobs(10) {
             let (plan, before) = best_strategy(&pieces, &stock, kerf);
-            let after = improve(plan, before.clone(), kerf);
+            let after = improve(plan, before.clone(), kerf).ready_for_the_saw(kerf);
 
             assert!(!before.is_better_than(&after));
             check(&after, kerf, pieces.len());
