@@ -38,7 +38,7 @@ file name.
 Print it from the browser to take to the garage. The summary comes out on the
 first page and every sheet after that fills a page of its own, turned
 sideways: its drawing, with its cutting list underneath. The drawing is made
-as big as the list leaves room for. Only a sheet with more than about 42
+as big as the list leaves room for. Only a sheet with more than about 33
 cuts has a list too long for that, and then the list runs on to the next
 page. Every page is headed with the job's name, which is the name of the
 job file: `utility-room.txt` prints as "utility-room, sheet 2 of 4". If the pages come out upright, choose Landscape in the print dialog.
