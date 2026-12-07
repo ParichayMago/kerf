@@ -3,17 +3,41 @@
 //! The drawings are SVG, a text format for pictures that browsers understand.
 //! Each drawing uses millimetres as its unit, so the numbers written into it
 //! are the same numbers the layout holds; the browser scales it to the page.
-//! When printed, every drawing gets a page of its own, turned sideways, and
-//! the sheet's cutting list follows on the next page.
+//! When printed, every sheet gets a page of its own, turned sideways, with
+//! its cutting list under the drawing.
 
 use crate::layout::{Cut, Edge, Layout, Rect, SheetLayout, tally};
 
-/// The space a drawing gets when printed: the width of A4 paper turned
-/// sideways, inside 10 mm margins, and the height left over once the heading
-/// and the parts list have their room. The print rules in `STYLE` use the
-/// same margin and height.
+/// The printed page: A4 paper turned sideways, inside 10 mm margins. All of
+/// these sizes are in millimetres.
 const PRINT_WIDTH: f64 = 277.0;
-const PRINT_HEIGHT: f64 = 145.0;
+const PRINT_HEIGHT: f64 = 190.0;
+
+/// What a sheet's page holds besides its drawing: a heading above, then
+/// below it a few lines of notes and the cutting list in columns. `print_style`
+/// writes these sizes into the print rules, and `drawing_height` adds them up
+/// to find how tall the drawing may be, so the two always agree.
+const HEADING_LINE: f64 = 7.0;
+const HEADING_GAP: f64 = 3.0;
+const TEXT_LINE: f64 = 5.0;
+const NOTES_GAP: f64 = 2.0;
+const LIST_COLUMNS: usize = 3;
+
+/// How many letters are sure to fit on one printed line of a heading and of
+/// ordinary text. A line usually holds a good many more; guessing low only
+/// costs the drawing a little height, while guessing high would push the end
+/// of the cutting list on to the next page.
+const HEADING_LETTERS: usize = 80;
+const TEXT_LETTERS: usize = 120;
+
+/// Height left unused at the foot of the page, because browsers do not all
+/// round sizes the same way.
+const SPARE_HEIGHT: f64 = 5.0;
+
+/// The drawing is never made shorter than this, however long the cutting
+/// list is. A list too long for the room that leaves runs on to a second
+/// page; that takes more than 42 cuts on one sheet.
+const SMALLEST_DRAWING: f64 = 90.0;
 
 /// How tall the part names should come out on that paper, in millimetres.
 /// Cut numbers are a little bigger still.
@@ -32,19 +56,47 @@ const STYLE: &str = "
   .cut line { stroke: #c62828; }
   .cut circle { fill: #fff; stroke: #c62828; stroke-width: 3; }
   .cut text { fill: #c62828; font-weight: bold; }
-  .cutting-list ol { columns: 22em; }
-  .cutting-list li { break-inside: avoid; margin-bottom: 0.3em; }
-
-  @page { size: landscape; margin: 10mm; }
-  @media print {
-    body { max-width: none; margin: 0; padding: 0; }
-    section { break-before: page; margin-top: 0; }
-    h2, h3 { margin-top: 0; }
-    svg { max-height: 145mm; }
-    .cutting-list { break-before: page; }
-    .screen-only { display: none; }
-  }
+  .cuts { columns: 16em; }
+  .cuts li { break-inside: avoid; }
 ";
+
+/// The rules for printing. Everything on a sheet's page is given a fixed
+/// size here, so that `drawing_height` can tell how much room is left for
+/// the drawing. The browser fits the cutting list into its columns row by
+/// row, which makes it `TEXT_LINE` tall for every `LIST_COLUMNS` cuts.
+fn print_style() -> String {
+    // In `format!` text, `{{` and `}}` stand for a single brace.
+    format!(
+        "
+  @page {{ size: landscape; margin: 10mm; }}
+  @media print {{
+    body {{ max-width: none; margin: 0; padding: 0; font-size: 10pt; line-height: {TEXT_LINE}mm; }}
+    section {{ break-before: page; margin-top: 0; }}
+    h2 {{ font-size: 14pt; line-height: {HEADING_LINE}mm; margin: 0 0 {HEADING_GAP}mm; }}
+    svg {{ max-height: var(--print-height); }}
+    section p {{ margin: {NOTES_GAP}mm 0; }}
+    .cuts {{ columns: {LIST_COLUMNS}; margin: 0; }}
+    .screen-only {{ display: none; }}
+  }}
+"
+    )
+}
+
+/// How many printed lines a piece of text takes up when a line is sure to
+/// hold `letters` of it.
+fn printed_lines(text: &str, letters: usize) -> usize {
+    text.chars().count().div_ceil(letters).max(1)
+}
+
+/// How tall a sheet's drawing may be when printed, so that the heading, the
+/// notes and the cutting list all fit on the page with it.
+fn drawing_height(heading_lines: usize, note_lines: usize, cuts: usize) -> f64 {
+    let heading = heading_lines as f64 * HEADING_LINE + HEADING_GAP;
+    let notes = note_lines as f64 * TEXT_LINE + 2.0 * NOTES_GAP;
+    let list_rows = cuts.div_ceil(LIST_COLUMNS);
+    let list = list_rows as f64 * TEXT_LINE;
+    (PRINT_HEIGHT - heading - notes - list - SPARE_HEIGHT).max(SMALLEST_DRAWING)
+}
 
 /// Builds the whole page. The job's name goes in every heading, so that
 /// printed pages from different jobs can be told apart.
@@ -54,7 +106,10 @@ pub fn page(job_name: &str, layout: &Layout, summary: &[String]) -> String {
     let mut html = String::new();
     html.push_str("<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n");
     html.push_str(&format!("<title>Cutting layout: {job_name}</title>\n"));
-    html.push_str(&format!("<style>{STYLE}</style>\n</head>\n<body>\n"));
+    html.push_str(&format!(
+        "<style>{STYLE}{}</style>\n</head>\n<body>\n",
+        print_style()
+    ));
     html.push_str(&format!("<h1>Cutting layout: {job_name}</h1>\n"));
 
     for line in summary {
@@ -67,51 +122,61 @@ pub fn page(job_name: &str, layout: &Layout, summary: &[String]) -> String {
     }
     html.push_str(
         "<p>Sizes are in millimetres. The red lines are the saw cuts; make them in the numbered order. \
-         Each sheet's cutting list says what to set for every cut. \
          Dashed rectangles are offcuts.</p>\n\
-         <p class=\"screen-only\">When printed, each drawing fills a page of its own, turned sideways, \
-         and its cutting list follows on the next page. \
+         <p>The list under each drawing says what to set for every cut and where to measure it from. \
+         A rip is measured from the top edge of the piece being cut, as the drawing shows it, \
+         and a cross-cut from its left end. \
+         &ldquo;From cut 3&rdquo; means that edge is the one cut 3 left; \
+         &ldquo;from the sheet edge&rdquo; or &ldquo;sheet end&rdquo; means it is the sheet&rsquo;s own. \
+         The wood between that edge and the blade comes out at the size given, \
+         except for a trim, which is measured to the edge you keep.</p>\n\
+         <p class=\"screen-only\">When printed, each sheet fills a page of its own, turned sideways, \
+         with its cutting list under the drawing. \
          If the pages come out upright, choose Landscape in the print dialog.</p>\n",
     );
 
     for (index, sheet) in layout.sheets.iter().enumerate() {
-        html.push_str(&format!(
-            "<section>\n<h2>{job_name}, sheet {} of {}: {}{}</h2>\n",
+        let heading = format!(
+            "{job_name}, sheet {} of {}: {}{}",
             index + 1,
             layout.sheets.len(),
             sheet.label(),
             if sheet.bought { " (to buy)" } else { "" },
-        ));
-        html.push_str(&drawing(sheet));
+        );
 
+        // The notes under the drawing: a line about trimming on a sheet
+        // that is trimmed, then the parts, which may need several lines.
         let parts: Vec<String> = tally(sheet.placed.iter().map(|placed| placed.piece.label()))
             .into_iter()
             .map(|(count, label)| format!("{count} × {label}"))
             .collect();
+        let parts = format!("Parts: {}", parts.join(", "));
+        let mut note_lines = printed_lines(&parts, TEXT_LETTERS);
         // The trimming cuts are the first two on a sheet that has them.
         let trimming = if sheet.trim > 0 {
-            format!(
+            let trimming = format!(
                 "First trim {trim} mm off the top edge and the left end (cuts 1 and 2). \
-                 No part comes within {trim} mm of the other two edges.<br>\n",
+                 No part comes within {trim} mm of the other two edges.",
                 trim = sheet.trim
-            )
+            );
+            note_lines += printed_lines(&trimming, TEXT_LETTERS);
+            format!("{trimming}<br>\n")
         } else {
             String::new()
         };
-        html.push_str(&format!(
-            "<p>{trimming}Parts: {}</p>\n",
-            escape(&parts.join(", "))
-        ));
 
-        // The list is printed on a page of its own, so its heading says
-        // again which job and sheet it belongs to.
-        html.push_str(&format!(
-            "<div class=\"cutting-list\">\n<h3>{job_name}, sheet {} of {}: cutting list</h3>\n",
-            index + 1,
-            layout.sheets.len(),
-        ));
+        // The drawing gets whatever height the rest of the page leaves.
+        let height = drawing_height(
+            printed_lines(&heading, HEADING_LETTERS),
+            note_lines,
+            sheet.cuts.len(),
+        );
+
+        html.push_str(&format!("<section>\n<h2>{heading}</h2>\n"));
+        html.push_str(&drawing(sheet, height));
+        html.push_str(&format!("<p>{trimming}{}</p>\n", escape(&parts)));
         html.push_str(&cutting_list(sheet));
-        html.push_str("</div>\n</section>\n");
+        html.push_str("</section>\n");
     }
 
     html.push_str("</body>\n</html>\n");
@@ -121,46 +186,51 @@ pub fn page(job_name: &str, layout: &Layout, summary: &[String]) -> String {
 /// Lists a sheet's cuts in the order they are made, each with the size to
 /// set and the edge to measure it from. The list is numbered by the browser,
 /// starting from 1, which matches the numbers on the drawing.
+///
+/// The lines are kept short, so that three columns of them fit across the
+/// printed page and the list can share that page with the drawing. The page's
+/// opening paragraphs say how to read them.
 fn cutting_list(sheet: &SheetLayout) -> String {
-    let mut html = String::from(
-        "<p>Each line gives the size to set and the edge of the piece to measure it from. \
-         Top and left are as the drawing shows them. \
-         The wood between that edge and the blade comes out at the size given, \
-         except for a trim, which is measured to the edge you keep.</p>\n<ol>\n",
-    );
+    let mut html = String::from("<ol class=\"cuts\">\n");
 
     for (index, cut) in sheet.cuts.iter().enumerate() {
-        // A cut along the sheet is measured from the top edge of the piece
-        // being cut, a cut across from its left end.
-        let edge = match (cut.from, cut.runs_down) {
-            (Edge::Sheet, false) => "the sheet's top edge".to_string(),
-            (Edge::Sheet, true) => "the sheet's left end".to_string(),
-            (Edge::Cut(earlier), false) => format!("the edge left by cut {}", earlier + 1),
-            (Edge::Cut(earlier), true) => format!("the end left by cut {}", earlier + 1),
-        };
         // The trimming cuts are the first two on a sheet that has them.
         let trimming = sheet.trim > 0 && index < 2;
-        let line = if trimming {
-            format!("Trim: <b>{}</b> in from {edge}", cut.setting)
-        } else if cut.runs_down {
-            format!("Cross-cut: <b>{}</b> from {edge}", cut.setting)
-        } else {
-            format!("Rip: <b>{}</b> from {edge}", cut.setting)
+        // A cut along the sheet is measured from the top edge of the piece
+        // being cut, a cut across from its left end. The line says whose
+        // edge that is: the sheet's own, or one an earlier cut left.
+        let edge = match (cut.from, cut.runs_down) {
+            (Edge::Sheet, false) if trimming => "the top edge".to_string(),
+            (Edge::Sheet, true) if trimming => "the left end".to_string(),
+            (Edge::Sheet, false) => "the sheet edge".to_string(),
+            (Edge::Sheet, true) => "the sheet end".to_string(),
+            (Edge::Cut(earlier), _) => format!("cut {}", earlier + 1),
         };
-        html.push_str(&format!("<li>{line}</li>\n"));
+        let kind = if trimming {
+            "Trim"
+        } else if cut.runs_down {
+            "Cross-cut"
+        } else {
+            "Rip"
+        };
+        html.push_str(&format!(
+            "<li>{kind}: <b>{}</b> from {edge}</li>\n",
+            cut.setting
+        ));
     }
 
     html.push_str("</ol>\n");
     html
 }
 
-/// Draws one sheet.
-fn drawing(sheet: &SheetLayout) -> String {
+/// Draws one sheet. `print_height` is how tall the drawing may be on the
+/// printed page, in millimetres.
+fn drawing(sheet: &SheetLayout, print_height: f64) -> String {
     // Text sizes are in sheet millimetres like everything else, and shrink
     // with the drawing. A full sheet printed on A4 comes out at about a ninth
     // of its real size, so text that should be 4 mm tall on paper has to be
     // about 35 mm tall on the sheet.
-    let paper_scale = (PRINT_WIDTH / sheet.length as f64).min(PRINT_HEIGHT / sheet.width as f64);
+    let paper_scale = (PRINT_WIDTH / sheet.length as f64).min(print_height / sheet.width as f64);
     let text_size = PRINT_TEXT / paper_scale;
     let number_size = text_size * 1.15;
     let circle_radius = text_size * 0.8;
@@ -180,8 +250,10 @@ fn drawing(sheet: &SheetLayout) -> String {
     }
 
     let mut svg = String::new();
+    // `--print-height` is a value the print rules pick up, so that each
+    // drawing gets its own height on paper. It does nothing on screen.
     svg.push_str(&format!(
-        "<svg viewBox=\"{:.1} {:.1} {:.1} {:.1}\">\n",
+        "<svg style=\"--print-height: {print_height:.0}mm\" viewBox=\"{:.1} {:.1} {:.1} {:.1}\">\n",
         -margin,
         -margin,
         sheet.length as f64 + 2.0 * margin,
@@ -474,30 +546,39 @@ mod tests {
                 width / 2
             ))
             .unwrap();
-            let svg = drawing(&best_layout(&job).sheets[0]);
+            let sheet = &best_layout(&job).sheets[0];
 
-            // The browser shrinks the drawing until it fits the printed page
-            // both ways, so the smaller of the two scales applies.
-            let view_box = numbers_in(&svg, "<svg", "viewBox");
-            let paper_scale = (PRINT_WIDTH / view_box[2]).min(PRINT_HEIGHT / view_box[3]);
+            // Try the drawing with a page almost to itself, and squeezed as
+            // far as a long cutting list can squeeze it.
+            let roomy = drawing_height(1, 1, sheet.cuts.len());
+            for height in [roomy, SMALLEST_DRAWING] {
+                let svg = drawing(sheet, height);
 
-            let cut_number = numbers_in(&svg, "<circle", "font-size")[0] * paper_scale;
-            let part_name = numbers_in(&svg, "class=\"part-label\"", "font-size")[0] * paper_scale;
-            assert!(
-                cut_number >= 4.0,
-                "{length} × {width}: cut numbers are {cut_number:.1} mm"
-            );
-            assert!(
-                part_name >= 3.5,
-                "{length} × {width}: part names are {part_name:.1} mm"
-            );
+                // The browser shrinks the drawing until it fits the space it
+                // has both ways, so the smaller of the two scales applies.
+                let view_box = numbers_in(&svg, "<svg", "viewBox");
+                let paper_scale = (PRINT_WIDTH / view_box[2]).min(height / view_box[3]);
+
+                let cut_number = numbers_in(&svg, "<circle", "font-size")[0] * paper_scale;
+                let part_name =
+                    numbers_in(&svg, "class=\"part-label\"", "font-size")[0] * paper_scale;
+                assert!(
+                    cut_number >= 4.0,
+                    "{length} × {width} at {height} mm: cut numbers are {cut_number:.1} mm"
+                );
+                assert!(
+                    part_name >= 3.5,
+                    "{length} × {width} at {height} mm: part names are {part_name:.1} mm"
+                );
+            }
         }
     }
 
     #[test]
     fn the_numbers_of_the_trimming_cuts_are_shown_whole_and_stay_readable() {
         let job = input::parse("trim, 10\nsheet, 2440, 1220, buy\npart, Panel, 1220, 610").unwrap();
-        let svg = drawing(&best_layout(&job).sheets[0]);
+        let height = 130.0;
+        let svg = drawing(&best_layout(&job).sheets[0], height);
         let view_box = numbers_in(&svg, "<svg", "viewBox");
 
         // Cut 1 runs along the top edge, 10 mm in. Its circle is far bigger
@@ -512,7 +593,7 @@ mod tests {
             view_box[1]
         );
 
-        let paper_scale = (PRINT_WIDTH / view_box[2]).min(PRINT_HEIGHT / view_box[3]);
+        let paper_scale = (PRINT_WIDTH / view_box[2]).min(height / view_box[3]);
         let cut_number = numbers_in(&svg, "<circle", "font-size")[0] * paper_scale;
         assert!(cut_number >= 4.0, "cut numbers are {cut_number:.1} mm");
     }
@@ -542,18 +623,66 @@ mod tests {
         assert_eq!(html.matches("<section>").count(), 2);
         assert!(html.contains("@page { size: landscape; margin: 10mm; }"));
         assert!(html.contains("section { break-before: page;"));
-        // The printed drawing gets the height the text sizes were worked out for.
-        assert!(html.contains(&format!("svg {{ max-height: {PRINT_HEIGHT}mm; }}")));
-        // Each sheet's cutting list starts a page of its own, under a
-        // heading that says which sheet it is.
-        assert!(html.contains(".cutting-list { break-before: page; }"));
-        assert!(html.contains("<h3>shed, sheet 1 of 2: cutting list</h3>"));
-        assert!(html.contains("<h3>shed, sheet 2 of 2: cutting list</h3>"));
+        // Nothing else starts a new page: the cutting list stays with its
+        // drawing.
+        assert_eq!(html.matches("break-before").count(), 1);
+
+        // Each sheet's page holds its heading, its drawing and its cutting
+        // list, in that order.
+        for sheet in html.split("<section>").skip(1) {
+            let heading = sheet.find("<h2>").unwrap();
+            let drawing = sheet.find("<svg").unwrap();
+            let list = sheet.find("<ol class=\"cuts\">").unwrap();
+            let end = sheet.find("</section>").unwrap();
+            assert!(heading < drawing && drawing < list && list < end);
+        }
+    }
+
+    #[test]
+    fn the_drawing_leaves_room_on_its_page_for_the_cutting_list() {
+        // A page is 190 mm tall. The heading takes 10, two lines of notes 14
+        // and a spare 5 is kept. Eighteen cuts in three columns make six
+        // rows of 5 mm, which leaves 131 for the drawing.
+        assert_eq!(drawing_height(1, 2, 18), 131.0);
+        // One more cut starts a seventh row.
+        assert_eq!(drawing_height(1, 2, 19), 126.0);
+        // A second line of heading or of notes costs the drawing its height.
+        assert_eq!(drawing_height(2, 2, 18), 124.0);
+        assert_eq!(drawing_height(1, 3, 18), 126.0);
+        // However long the list, the drawing keeps a size worth looking at.
+        assert_eq!(drawing_height(1, 2, 200), SMALLEST_DRAWING);
+
+        // The print rules use the sizes that sum was made with.
+        let style = print_style();
+        assert!(style.contains(
+            "body { max-width: none; margin: 0; padding: 0; font-size: 10pt; line-height: 5mm; }"
+        ));
+        assert!(style.contains("h2 { font-size: 14pt; line-height: 7mm; margin: 0 0 3mm; }"));
+        assert!(style.contains("section p { margin: 2mm 0; }"));
+        assert!(style.contains(".cuts { columns: 3; margin: 0; }"));
+        assert!(style.contains("svg { max-height: var(--print-height); }"));
+
+        // The bookcase's first sheet is that page: one line of heading, a
+        // line about trimming, a line of parts and eighteen cuts.
+        let job = input::parse(include_str!("../examples/bookcase.txt")).unwrap();
+        let layout = best_layout(&job);
+        assert_eq!(layout.sheets[0].cuts.len(), 18);
+        let html = page("bookcase", &layout, &[]);
+        assert!(html.contains("<svg style=\"--print-height: 131mm\""));
+    }
+
+    #[test]
+    fn long_notes_are_counted_as_several_printed_lines() {
+        assert_eq!(printed_lines("", 120), 1);
+        assert_eq!(printed_lines(&"a".repeat(120), 120), 1);
+        assert_eq!(printed_lines(&"a".repeat(121), 120), 2);
+        // Letters are counted, not bytes: "×" takes two bytes.
+        assert_eq!(printed_lines(&"×".repeat(120), 120), 1);
     }
 
     /// The lines of the first cutting list on a page, without their tags.
     fn cutting_list_lines(html: &str) -> Vec<String> {
-        let list = &html[html.find("<ol>").unwrap()..html.find("</ol>").unwrap()];
+        let list = &html[html.find("<ol").unwrap()..html.find("</ol>").unwrap()];
         list.lines()
             .filter_map(|line| line.strip_prefix("<li>")?.strip_suffix("</li>"))
             .map(|line| line.replace("<b>", "").replace("</b>", ""))
@@ -567,14 +696,14 @@ mod tests {
         assert_eq!(
             cutting_list_lines(&html),
             [
-                "Trim: 10 in from the sheet's top edge",
-                "Trim: 10 in from the sheet's left end",
-                "Rip: 300 from the edge left by cut 1",
-                "Cross-cut: 600 from the end left by cut 2",
+                "Trim: 10 from the top edge",
+                "Trim: 10 from the left end",
+                "Rip: 300 from cut 1",
+                "Cross-cut: 600 from cut 2",
             ]
         );
         // The size stands out from the words around it.
-        assert!(html.contains("<li>Rip: <b>300</b> from the edge left by cut 1</li>"));
+        assert!(html.contains("<li>Rip: <b>300</b> from cut 1</li>"));
 
         let job = input::parse(
             "sheet, 1200, 400\npart, Side, 700, 400, grain\npart, Rail, 350, 100, grain",
@@ -584,9 +713,9 @@ mod tests {
         assert_eq!(
             cutting_list_lines(&html),
             [
-                "Cross-cut: 700 from the sheet's left end",
-                "Cross-cut: 350 from the end left by cut 1",
-                "Rip: 100 from the sheet's top edge",
+                "Cross-cut: 700 from the sheet end",
+                "Cross-cut: 350 from cut 1",
+                "Rip: 100 from the sheet edge",
             ]
         );
     }
@@ -670,7 +799,7 @@ mod tests {
         // The part leaves a 497 × 300 offcut beside it and a 1000 × 17 sliver
         // below, where the rip runs the whole length of the sheet.
         let job = input::parse("sheet, 1000, 320\npart, Top, 500, 300").unwrap();
-        let svg = drawing(&best_layout(&job).sheets[0]);
+        let svg = drawing(&best_layout(&job).sheets[0], 145.0);
 
         assert_eq!(svg.matches("class=\"offcut\"").count(), 2);
         assert_eq!(svg.matches("class=\"offcut-label\"").count(), 1);
