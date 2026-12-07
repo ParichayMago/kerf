@@ -56,9 +56,10 @@ const STYLE: &str = "
   .part { fill: #f1dcae; stroke: #333; stroke-width: 2; }
   .offcut { fill: #fff; stroke: #999; stroke-width: 2; stroke-dasharray: 14 10; }
   .offcut-label { fill: #888; }
-  .cut line { stroke: #c62828; }
-  .cut circle { fill: #fff; stroke: #c62828; stroke-width: 3; }
-  .cut text { fill: #c62828; font-weight: bold; }
+  .cut, .pointer line { stroke: #c62828; }
+  .pointer circle { fill: #c62828; }
+  .number circle { fill: #fff; stroke: #c62828; stroke-width: 3; }
+  .number text { fill: #c62828; font-weight: bold; }
   .cuts { width: 100%; table-layout: fixed; border-collapse: collapse; }
   .cuts td { padding: 0 1em 0 0; vertical-align: top; }
 ";
@@ -308,7 +309,6 @@ fn drawing(sheet: &SheetLayout, print_height: f64) -> String {
 
     // Remember where the writing goes, to keep the cut numbers off it.
     let mut labels: Vec<Patch> = Vec::new();
-    let mut numbers: Vec<Patch> = Vec::new();
 
     for offcut in &sheet.offcuts {
         svg.push_str(&rectangle("offcut", offcut));
@@ -332,29 +332,54 @@ fn drawing(sheet: &SheetLayout, print_height: f64) -> String {
     }
 
     // Cuts go on top: a red line down the middle of the strip the blade
-    // removes, with the cut's number in a circle on the line.
-    for (index, cut) in sheet.cuts.iter().enumerate() {
+    // removes. All the lines are drawn before any of the numbers, so that
+    // no line runs across another cut's number.
+    let mut lines: Vec<Line> = Vec::new();
+    for cut in &sheet.cuts {
         let (start, end, thickness) = cut_line(cut);
-        let (x, y) = number_position(start, end, circle_radius, &labels, &numbers);
-        numbers.push(Patch::centred(
-            x,
-            y,
-            2.0 * circle_radius,
-            2.0 * circle_radius,
-        ));
-
         svg.push_str(&format!(
-            "<g class=\"cut\">\
-             <line x1=\"{}\" y1=\"{}\" x2=\"{}\" y2=\"{}\" stroke-width=\"{}\"/>\
-             <circle cx=\"{x:.1}\" cy=\"{y:.1}\" r=\"{circle_radius:.1}\"/>\
-             <text x=\"{x:.1}\" y=\"{y:.1}\" dy=\"0.35em\" font-size=\"{number_size:.1}\">{}</text>\
-             </g>\n",
+            "<line class=\"cut\" x1=\"{}\" y1=\"{}\" x2=\"{}\" y2=\"{}\" stroke-width=\"{}\"/>\n",
             start.0,
             start.1,
             end.0,
             end.1,
             thickness.max(2), // keep even a very thin blade visible
+        ));
+        lines.push((start, end));
+    }
+
+    // Each cut's number goes in a circle on its line. A number with no room
+    // on its line stands beside it, joined by a thin pointer to a dot on
+    // the line. The pointers go under all the circles, as the lines do.
+    let numbers = number_positions(
+        &lines,
+        circle_radius,
+        &labels,
+        (sheet.length as f64, sheet.width as f64),
+    );
+    for number in &numbers {
+        if let Some((dot_x, dot_y)) = number.points_at {
+            svg.push_str(&format!(
+                "<g class=\"pointer\">\
+                 <line x1=\"{dot_x:.1}\" y1=\"{dot_y:.1}\" x2=\"{:.1}\" y2=\"{:.1}\" stroke-width=\"{:.1}\"/>\
+                 <circle cx=\"{dot_x:.1}\" cy=\"{dot_y:.1}\" r=\"{:.1}\"/>\
+                 </g>\n",
+                number.x,
+                number.y,
+                circle_radius * POINTER_WIDTH,
+                circle_radius * DOT_SIZE,
+            ));
+        }
+    }
+    for (index, number) in numbers.iter().enumerate() {
+        svg.push_str(&format!(
+            "<g class=\"number\">\
+             <circle cx=\"{x:.1}\" cy=\"{y:.1}\" r=\"{circle_radius:.1}\"/>\
+             <text x=\"{x:.1}\" y=\"{y:.1}\" dy=\"0.35em\" font-size=\"{number_size:.1}\">{}</text>\
+             </g>\n",
             index + 1,
+            x = number.x,
+            y = number.y,
         ));
     }
 
@@ -390,6 +415,16 @@ fn rectangle(class: &str, rect: &Rect) -> String {
     )
 }
 
+/// A cut's line on the drawing: where it starts and where it ends.
+type Line = ((f64, f64), (f64, f64));
+
+/// The sizes of the things that mark a cut, as shares of the radius of the
+/// circle its number is written in: the gap kept between two numbers, the
+/// dot a pointer ends in, and how thick a pointer is drawn.
+const NUMBER_GAP: f64 = 0.25;
+const DOT_SIZE: f64 = 0.2;
+const POINTER_WIDTH: f64 = 0.09;
+
 /// A patch of the drawing that has writing on it.
 struct Patch {
     left: f64,
@@ -409,59 +444,264 @@ impl Patch {
         }
     }
 
-    fn overlaps(&self, other: &Patch) -> bool {
-        self.left < other.right
-            && other.left < self.right
-            && self.top < other.bottom
-            && other.top < self.bottom
+    /// Whether a circle would cover any of this patch.
+    fn is_under(&self, circle: &Disc) -> bool {
+        let nearest_x = circle.x.clamp(self.left, self.right);
+        let nearest_y = circle.y.clamp(self.top, self.bottom);
+        (circle.x - nearest_x).hypot(circle.y - nearest_y) < circle.radius
     }
 }
 
-/// Chooses where on a cut line to write the cut's number: as near the middle
-/// of the line as possible without covering a label or another cut's number.
-/// On a crowded sheet that can be impossible; then covering part of a label
-/// is better than covering another number.
-fn number_position(
-    start: (f64, f64),
-    end: (f64, f64),
+/// A round patch of the drawing: a cut's number in its circle, or part of
+/// the pointer that joins a number to its line.
+struct Disc {
+    x: f64,
+    y: f64,
+    radius: f64,
+}
+
+impl Disc {
+    /// Whether two discs are at least `gap` apart.
+    fn is_clear_of(&self, other: &Disc, gap: f64) -> bool {
+        (self.x - other.x).hypot(self.y - other.y) >= self.radius + other.radius + gap
+    }
+
+    /// Whether the disc lies over any of a cut's line.
+    fn covers(&self, line: &Line) -> bool {
+        let (x, y) = nearest_point(line, (self.x, self.y), 0.0);
+        (self.x - x).hypot(self.y - y) < self.radius
+    }
+}
+
+/// The point on a line nearest to `point`, keeping `inset` away from the
+/// line's ends where the line is long enough for that.
+fn nearest_point(line: &Line, point: (f64, f64), inset: f64) -> (f64, f64) {
+    let (start, end) = *line;
+    let inset_of = |from: f64, to: f64| {
+        let (low, high) = (from.min(to), from.max(to));
+        if high - low < 2.0 * inset {
+            let middle = (low + high) / 2.0;
+            (middle, middle)
+        } else {
+            (low + inset, high - inset)
+        }
+    };
+    let (left, right) = inset_of(start.0, end.0);
+    let (top, bottom) = inset_of(start.1, end.1);
+    (point.0.clamp(left, right), point.1.clamp(top, bottom))
+}
+
+/// Where a cut's number is written.
+#[derive(Debug, PartialEq)]
+struct Number {
+    /// The middle of its circle.
+    x: f64,
+    y: f64,
+    /// For a number that stands beside its line, the spot on the line that
+    /// its pointer runs to. A number on its line has none.
+    points_at: Option<(f64, f64)>,
+}
+
+/// Chooses where to write the number of every cut, so that no two numbers
+/// touch and each can be told to belong to its own line. `lines` are the
+/// cuts' lines in the order the cuts are made, and the answer is in the same
+/// order. `sheet` is the length and width of the sheet.
+///
+/// A number goes on its line, as near the middle as it can without covering
+/// a label or coming too near another number. The shortest lines choose
+/// first, because they have the fewest places to offer, and the long lines
+/// that pass them move their numbers along out of the way. A line with no
+/// free place left has its number put beside it, with a pointer.
+fn number_positions(
+    lines: &[Line],
     radius: f64,
     labels: &[Patch],
-    numbers: &[Patch],
-) -> (f64, f64) {
+    sheet: (f64, f64),
+) -> Vec<Number> {
+    let length_of = |line: &Line| (line.1.0 - line.0.0).abs() + (line.1.1 - line.0.1).abs();
+    let mut shortest_first: Vec<usize> = (0..lines.len()).collect();
+    shortest_first.sort_by(|&a, &b| length_of(&lines[a]).total_cmp(&length_of(&lines[b])));
+
+    let mut numbers: Vec<Option<Number>> = lines.iter().map(|_| None).collect();
+    // The numbers and pointers placed so far.
+    let mut taken: Vec<Disc> = Vec::new();
+
+    for index in shortest_first {
+        let line = &lines[index];
+        let number = on_the_line(line, radius, labels, &taken)
+            .or_else(|| beside_the_line(index, lines, radius, labels, &taken, sheet))
+            // A sheet with no free place anywhere: the middle of the line
+            // is as good as any other.
+            .unwrap_or_else(|| Number {
+                x: (line.0.0 + line.1.0) / 2.0,
+                y: (line.0.1 + line.1.1) / 2.0,
+                points_at: None,
+            });
+
+        if let Some(dot) = number.points_at {
+            taken.extend(pointer(dot, (number.x, number.y), radius));
+        }
+        taken.push(Disc {
+            x: number.x,
+            y: number.y,
+            radius,
+        });
+        numbers[index] = Some(number);
+    }
+
+    numbers.into_iter().flatten().collect()
+}
+
+/// Finds a place for a number on its own line: as near the middle as
+/// possible, clear of the numbers already placed and, if it can be, of the
+/// labels too. On a crowded sheet covering part of a label is better than
+/// leaving the line. Gives nothing when other numbers leave no room at all.
+fn on_the_line(line: &Line, radius: f64, labels: &[Patch], taken: &[Disc]) -> Option<Number> {
+    let (start, end) = *line;
     let middle = ((start.0 + end.0) / 2.0, (start.1 + end.1) / 2.0);
     // A cut runs either straight down or straight along, so one of these is zero.
     let length = (end.0 - start.0) + (end.1 - start.1);
-    if length <= 0.0 {
-        return middle;
-    }
     // How far one millimetre along the line moves us in x and in y.
-    let (step_x, step_y) = ((end.0 - start.0) / length, (end.1 - start.1) / length);
-
-    let mut clear_of_numbers = None;
+    let (step_x, step_y) = if length > 0.0 {
+        ((end.0 - start.0) / length, (end.1 - start.1) / length)
+    } else {
+        (0.0, 0.0)
+    };
 
     // Try the middle first, then step outwards on both sides, stopping one
-    // radius short of the ends so the whole circle stays on the line.
-    let furthest = length / 2.0 - radius;
+    // radius short of the ends so the whole circle stays on the line. A line
+    // shorter than the circle is wide has only its middle to offer.
+    let furthest = (length / 2.0 - radius).max(0.0);
+    let mut distances = Vec::new();
     let mut distance = 0.0;
-    while distance <= furthest {
+    while distance < furthest {
+        distances.push(distance);
+        distance += radius / 4.0;
+    }
+    distances.push(furthest);
+
+    let gap = radius * NUMBER_GAP;
+    let mut on_a_label = None;
+    for distance in distances {
         for side in [1.0, -1.0] {
-            let x = middle.0 + step_x * distance * side;
-            let y = middle.1 + step_y * distance * side;
-            let circle = Patch::centred(x, y, 2.0 * radius, 2.0 * radius);
-            if numbers.iter().any(|patch| patch.overlaps(&circle)) {
+            let circle = Disc {
+                x: middle.0 + step_x * distance * side,
+                y: middle.1 + step_y * distance * side,
+                radius,
+            };
+            if !taken.iter().all(|other| circle.is_clear_of(other, gap)) {
                 continue;
             }
-            if !labels.iter().any(|patch| patch.overlaps(&circle)) {
-                return (x, y);
+            let number = Number {
+                x: circle.x,
+                y: circle.y,
+                points_at: None,
+            };
+            if !labels.iter().any(|label| label.is_under(&circle)) {
+                return Some(number);
             }
             // Remember the first spot that at least misses the other numbers.
-            if clear_of_numbers.is_none() {
-                clear_of_numbers = Some((x, y));
+            on_a_label.get_or_insert(number);
+        }
+    }
+    on_a_label
+}
+
+/// Finds a place for a number beside its line, for when the line itself is
+/// full: the nearest free spot on the sheet, or one a little further off if
+/// that keeps the number from covering a label or another cut's line. On a
+/// sheet so crowded that every pointer would have to pass under some other
+/// number, a number that stands clear with part of its pointer hidden still
+/// reads better than two numbers on top of each other.
+fn beside_the_line(
+    index: usize,
+    lines: &[Line],
+    radius: f64,
+    labels: &[Patch],
+    taken: &[Disc],
+    sheet: (f64, f64),
+) -> Option<Number> {
+    let line = &lines[index];
+    let gap = radius * NUMBER_GAP;
+    let step = radius / 2.0;
+    let mut best: Option<(f64, Number)> = None;
+
+    // Every spot on a grid across the sheet where the whole circle fits.
+    let mut y = radius;
+    while y <= sheet.1 - radius {
+        let mut x = radius;
+        while x <= sheet.0 - radius {
+            let spot = (x, y);
+            x += step;
+
+            let circle = Disc {
+                x: spot.0,
+                y: spot.1,
+                radius,
+            };
+            // The pointer runs to the nearest spot on the line, kept off
+            // the line's very end, where another cut usually meets it.
+            let dot = nearest_point(line, spot, 2.0 * radius * DOT_SIZE);
+            let reach = (spot.0 - dot.0).hypot(spot.1 - dot.1);
+
+            // The spot has to be far enough off for the pointer to show,
+            // and near enough to have a chance of being the best.
+            let mut cost = reach;
+            if reach < 2.0 * radius || best.as_ref().is_some_and(|(least, _)| cost >= *least) {
+                continue;
+            }
+            if !taken.iter().all(|other| circle.is_clear_of(other, gap)) {
+                continue;
+            }
+
+            if labels.iter().any(|label| label.is_under(&circle)) {
+                cost += 2.0 * radius;
+            }
+            let on_another_line = lines
+                .iter()
+                .enumerate()
+                .any(|(other, line)| other != index && circle.covers(line));
+            if on_another_line {
+                cost += 4.0 * radius;
+            }
+            let pointer_is_hidden = pointer(dot, spot, radius)
+                .iter()
+                .any(|part| !taken.iter().all(|other| part.is_clear_of(other, 0.0)));
+            if pointer_is_hidden {
+                cost += 12.0 * radius;
+            }
+
+            if best.as_ref().is_none_or(|(least, _)| cost < *least) {
+                let number = Number {
+                    x: spot.0,
+                    y: spot.1,
+                    points_at: Some(dot),
+                };
+                best = Some((cost, number));
             }
         }
-        distance += radius / 2.0;
+        y += step;
     }
-    clear_of_numbers.unwrap_or(middle)
+    best.map(|(_, number)| number)
+}
+
+/// The room a pointer takes up, as a row of small discs: from its dot on
+/// the cut's line to the rim of the number's circle.
+fn pointer(dot: (f64, f64), number: (f64, f64), radius: f64) -> Vec<Disc> {
+    let dot_radius = radius * DOT_SIZE;
+    let reach = (number.0 - dot.0).hypot(number.1 - dot.1);
+    let mut discs = Vec::new();
+    let mut along = 0.0;
+    while along < reach - radius {
+        let share = along / reach;
+        discs.push(Disc {
+            x: dot.0 + (number.0 - dot.0) * share,
+            y: dot.1 + (number.1 - dot.1) * share,
+            radius: dot_radius,
+        });
+        along += dot_radius;
+    }
+    discs
 }
 
 /// A piece of writing for the drawing.
@@ -822,43 +1062,186 @@ mod tests {
         assert_eq!(html.matches("class=\"cut\"").count(), cuts);
     }
 
+    /// The sheet the made-up lines below are drawn on.
+    const SHEET: (f64, f64) = (1000.0, 600.0);
+
+    fn on_its_line(x: f64, y: f64) -> Number {
+        Number {
+            x,
+            y,
+            points_at: None,
+        }
+    }
+
+    /// The circles drawn for the cut numbers, in the order of the cuts:
+    /// the middle of each and its radius.
+    fn numbers_drawn(svg: &str) -> Vec<(f64, f64, f64)> {
+        svg.split("<g class=\"number\">")
+            .skip(1)
+            .map(|number| {
+                (
+                    numbers_in(number, "<circle", "cx")[0],
+                    numbers_in(number, "<circle", "cy")[0],
+                    numbers_in(number, "<circle", "r")[0],
+                )
+            })
+            .collect()
+    }
+
     #[test]
     fn a_cut_number_goes_in_the_middle_of_a_clear_line() {
-        let position = number_position((100.0, 50.0), (100.0, 450.0), 20.0, &[], &[]);
-        assert_eq!(position, (100.0, 250.0));
+        let numbers = number_positions(&[((100.0, 50.0), (100.0, 450.0))], 20.0, &[], SHEET);
+        assert_eq!(numbers, [on_its_line(100.0, 250.0)]);
     }
 
     #[test]
     fn a_cut_number_moves_along_its_line_to_stay_off_a_label() {
         // A label sits right beside the middle of an upright cut line.
         let label = Patch::centred(130.0, 250.0, 60.0, 80.0);
-        let (x, y) = number_position((100.0, 50.0), (100.0, 450.0), 20.0, &[label], &[]);
+        let line = ((100.0, 50.0), (100.0, 450.0));
+        let numbers = number_positions(&[line], 20.0, &[label], SHEET);
+        let number = &numbers[0];
 
-        assert_eq!(x, 100.0, "the number stays on its line");
+        assert_eq!(number.x, 100.0, "the number stays on its line");
+        assert_eq!(number.points_at, None);
         assert!(
-            (70.0..=430.0).contains(&y),
+            (70.0..=430.0).contains(&number.y),
             "the circle stays between the ends of the line"
         );
-        let circle = Patch::centred(x, y, 40.0, 40.0);
-        assert!(!circle.overlaps(&Patch::centred(130.0, 250.0, 60.0, 80.0)));
+        // The label reaches from 210 to 290 down the line.
+        assert!((number.y - 250.0).abs() >= 60.0);
     }
 
     #[test]
     fn a_cut_number_covers_a_label_rather_than_another_number() {
-        // The label lies over the whole line; another number sits in the middle.
+        // The label lies over the whole of the long line, and a short line
+        // crosses its middle.
         let label = Patch::centred(250.0, 100.0, 500.0, 50.0);
-        let other_number = Patch::centred(250.0, 100.0, 40.0, 40.0);
-        let (x, y) = number_position(
-            (0.0, 100.0),
-            (500.0, 100.0),
-            20.0,
-            &[label],
-            &[other_number],
-        );
+        let long = ((0.0, 100.0), (500.0, 100.0));
+        let short = ((250.0, 70.0), (250.0, 130.0));
+        let numbers = number_positions(&[long, short], 20.0, &[label], SHEET);
 
-        assert_eq!(y, 100.0);
-        let circle = Patch::centred(x, y, 40.0, 40.0);
-        assert!(!circle.overlaps(&Patch::centred(250.0, 100.0, 40.0, 40.0)));
+        assert_eq!(numbers[1], on_its_line(250.0, 100.0));
+        assert_eq!(numbers[0].y, 100.0);
+        assert_eq!(numbers[0].points_at, None);
+        assert!((numbers[0].x - 250.0).abs() >= 40.0);
+    }
+
+    #[test]
+    fn a_short_line_keeps_its_number_and_the_long_lines_beside_it_move_theirs() {
+        // Two long cuts 103 apart with a short cut between them, near the
+        // middle of both, as on sheet 2 of the cabinet. The long cuts are
+        // made first, but the short one has only one place for its number.
+        let above = ((0.0, 300.0), (700.0, 300.0));
+        let below = ((0.0, 403.0), (700.0, 403.0));
+        let between = ((360.0, 301.5), (360.0, 401.5));
+        let numbers = number_positions(&[above, below, between], 35.0, &[], SHEET);
+
+        assert_eq!(numbers[2], on_its_line(360.0, 351.5));
+        for long in &numbers[..2] {
+            assert_eq!(long.points_at, None);
+            let apart = (long.x - 360.0).hypot(long.y - 351.5);
+            assert!(apart > 70.0, "only {apart:.1} from the short cut's number");
+        }
+        assert_eq!(numbers[0].y, 300.0);
+        assert_eq!(numbers[1].y, 403.0);
+    }
+
+    #[test]
+    fn a_number_with_no_room_on_its_line_stands_beside_it_with_a_pointer() {
+        // Three short cuts side by side, 30 apart: too close for three
+        // circles 40 across, and too short to move a number along.
+        let lines = [
+            ((300.0, 200.0), (300.0, 250.0)),
+            ((330.0, 200.0), (330.0, 250.0)),
+            ((360.0, 200.0), (360.0, 250.0)),
+        ];
+        let numbers = number_positions(&lines, 20.0, &[], SHEET);
+
+        assert_eq!(numbers[0], on_its_line(300.0, 225.0));
+        assert_eq!(numbers[2], on_its_line(360.0, 225.0));
+
+        // The middle one points at its own line, from clear of it.
+        let (dot_x, dot_y) = numbers[1].points_at.expect("a pointer");
+        assert_eq!(dot_x, 330.0);
+        assert!((200.0..=250.0).contains(&dot_y));
+        let reach = (numbers[1].x - dot_x).hypot(numbers[1].y - dot_y);
+        assert!(reach >= 40.0, "the pointer is hidden under its number");
+        assert!(reach < 100.0, "the number is {reach:.1} from its line");
+
+        for other in [&numbers[0], &numbers[2]] {
+            let apart = (numbers[1].x - other.x).hypot(numbers[1].y - other.y);
+            assert!(apart > 40.0);
+            // Neither is the spot it points at under another number.
+            assert!((dot_x - other.x).hypot(dot_y - other.y) > 20.0);
+        }
+    }
+
+    #[test]
+    fn no_two_cut_numbers_touch_and_each_is_on_its_own_line() {
+        let jobs = [
+            include_str!("../examples/cabinet.txt").to_string(),
+            include_str!("../examples/cabinet.txt").to_string() + "\ntrim, 10",
+            include_str!("../examples/bookcase.txt").to_string(),
+            include_str!("../examples/utility-room.txt").to_string(),
+            include_str!("../examples/utility-room.txt").to_string() + "\ntrim, 10",
+            // Parts too small for a number each: some must stand beside.
+            "sheet, 1200, 600\npart, Block, 80, 50, 40\npart, Wedge, 60, 30, 20".to_string(),
+        ];
+        let mut with_a_pointer = 0;
+        for (job_number, job) in jobs.iter().enumerate() {
+            let layout = best_layout(&input::parse(job).unwrap());
+            for (sheet_number, sheet) in layout.sheets.iter().enumerate() {
+                let svg = drawing(sheet, 111.0);
+                let numbers = numbers_drawn(&svg);
+                assert_eq!(numbers.len(), sheet.cuts.len());
+                let place = format!("job {job_number}, sheet {}", sheet_number + 1);
+
+                let mut off_their_lines = 0;
+                for (index, &(x, y, radius)) in numbers.iter().enumerate() {
+                    for (other, &(other_x, other_y, _)) in
+                        numbers.iter().enumerate().skip(index + 1)
+                    {
+                        let apart = (x - other_x).hypot(y - other_y);
+                        assert!(
+                            apart > 2.0 * radius,
+                            "{place}: the numbers of cuts {} and {} overlap",
+                            index + 1,
+                            other + 1
+                        );
+                    }
+                    let (start, end, _) = cut_line(&sheet.cuts[index]);
+                    let on_its_line = (start.0 - 0.1..=end.0 + 0.1).contains(&x)
+                        && (start.1 - 0.1..=end.1 + 0.1).contains(&y);
+                    if !on_its_line {
+                        off_their_lines += 1;
+                    }
+                }
+
+                // A number is off its line only if it has a pointer to it,
+                // and the examples have room for every number on its line.
+                let pointers = svg.matches("<g class=\"pointer\">").count();
+                assert_eq!(off_their_lines, pointers, "{place}");
+                if job_number < 5 {
+                    assert_eq!(pointers, 0, "{place}");
+                }
+                with_a_pointer += pointers;
+            }
+        }
+        assert!(with_a_pointer > 0, "the small parts should need pointers");
+    }
+
+    #[test]
+    fn pointers_and_cut_lines_are_drawn_under_the_numbers() {
+        let job =
+            input::parse("sheet, 1200, 600\npart, Block, 80, 50, 40\npart, Wedge, 60, 30, 20")
+                .unwrap();
+        let svg = drawing(&best_layout(&job).sheets[0], 111.0);
+        let last_line = svg.rfind("<line class=\"cut\"").unwrap();
+        let last_pointer = svg.rfind("<g class=\"pointer\">").unwrap();
+        let first_number = svg.find("<g class=\"number\">").unwrap();
+        assert!(last_line < first_number);
+        assert!(last_pointer < first_number);
     }
 
     #[test]

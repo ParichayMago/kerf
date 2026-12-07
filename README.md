@@ -85,6 +85,10 @@ job file: `utility-room.txt` prints as "utility-room, sheet 2 of 4". If the page
 - Red lines are saw cuts. Every cut runs straight across a piece from edge to
   edge, so make them in the numbered order: each one cuts a piece that the
   earlier cuts have already freed.
+- A cut's number is in a circle on its line. No two numbers touch: where
+  cuts meet, the number of a short cut stays put and the longer cuts carry
+  theirs further along. Among parts too small for that, a number stands
+  beside its cut, joined by a thin line to a dot on the cut.
 - The numbers follow the way a sheet is sawn up. First come the rips, each
   along the whole length of the sheet, which leave it in strips. Then the
   strips are cross-cut. Last come the short cuts that bring those pieces down
