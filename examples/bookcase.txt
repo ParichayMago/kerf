@@ -1,6 +1,11 @@
 # A bookcase: an 18 mm carcass with a 6 mm back.
 kerf, 3
 
+# New sheets come with chipped, out-of-square edges. Before anything else,
+# one cut along a long edge and one across an end take them off, 10 mm in.
+# The parts are laid out inside those two cuts.
+trim, 10
+
 # A thickness is a number with "mm" after it. A part is only cut from
 # sheets of its own thickness, and each thickness gets its own number to buy.
 sheet, 2440, 1220, buy, 18mm

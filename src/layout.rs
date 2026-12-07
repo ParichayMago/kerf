@@ -4,7 +4,9 @@
 //! edge; it cannot stop halfway or turn a corner. So the layout is built the
 //! way you would cut it:
 //!
-//! 1. Every sheet starts as one free rectangle.
+//! 1. Every sheet starts as one free rectangle. A new sheet is trimmed first:
+//!    one cut along its top edge and one across its left end take off the
+//!    factory edges, and the free rectangle is what lies inside those cuts.
 //! 2. A part goes into the top-left corner of a free rectangle.
 //! 3. Two straight cuts release the part. What remains is two smaller free
 //!    rectangles, one to the right of the part and one below it. Each starts
@@ -106,8 +108,12 @@ pub struct SheetLayout {
     pub thickness: Option<f64>,
     /// True for a sheet that has to be bought, false for one you have.
     pub bought: bool,
+    /// How far in from the top edge and from the left end the sheet is
+    /// trimmed before anything else is cut, or 0 when it is used as it is.
+    pub trim: u32,
     pub placed: Vec<Placed>,
-    /// The saw cuts, in the order to make them.
+    /// The saw cuts, in the order to make them. On a trimmed sheet the first
+    /// two are the trimming cuts.
     pub cuts: Vec<Cut>,
     /// The free rectangles. While the layout is being built this is the space
     /// still available; afterwards it is the offcuts you get to keep.
@@ -300,11 +306,19 @@ struct StockSheet {
     width: u32,
     thickness: Option<f64>,
     bought: bool,
+    /// How much is trimmed off one long edge and one end before anything
+    /// else is cut. Always less than the length and the width.
+    trim: u32,
 }
 
 impl StockSheet {
     fn area(&self) -> u64 {
         self.length as u64 * self.width as u64
+    }
+
+    /// Whether a piece could go on this sheet once it has been trimmed.
+    fn has_room_for(&self, piece: &Piece) -> bool {
+        piece.fits_sheet(self.length - self.trim, self.width - self.trim)
     }
 }
 
@@ -377,6 +391,7 @@ fn best_layout_for_thickness(job: &Job, thickness: Option<f64>) -> Layout {
                 width: sheet.width,
                 thickness,
                 bought,
+                trim: job.trim_of(sheet),
             });
         }
     }
@@ -595,11 +610,11 @@ fn pack(plan: &Plan, kerf: u32) -> Layout {
         // No room on the sheets already started: start the next sheet that is
         // big enough, if there is one, and look again.
         if spot.is_none() {
-            let big_enough = stock
-                .iter()
-                .position(|sheet| piece.fits_sheet(sheet.length, sheet.width));
+            let big_enough = stock.iter().position(|sheet| sheet.has_room_for(piece));
             if let Some(index) = big_enough {
-                layout.sheets.push(SheetLayout::new(stock.remove(index)));
+                layout
+                    .sheets
+                    .push(SheetLayout::new(stock.remove(index), kerf));
                 spot = find_best_spot(&layout.sheets, piece, plan.fit_rule);
             }
         }
@@ -666,20 +681,61 @@ impl SheetLayout {
         }
     }
 
-    /// A fresh sheet: nothing placed, and the whole sheet is free.
-    fn new(sheet: StockSheet) -> SheetLayout {
+    /// A fresh sheet: nothing placed, and everything inside the trimmed
+    /// edges is free. A sheet that is not trimmed is free all over.
+    ///
+    /// Trimming is two cuts, made before any other. The first runs the whole
+    /// length of the sheet along its top edge, the second across what is
+    /// left of its left end:
+    ///
+    /// ```text
+    ///   +--------------------+
+    ///   +-+------------------+     Both cuts are `trim` in from the edge,
+    ///   | |                  |     measured to the side of the blade that
+    ///   | |       free       |     faces the free rectangle. The blade's
+    ///   | |                  |     width comes out of the strip that is
+    ///   +-+------------------+     thrown away.
+    /// ```
+    fn new(sheet: StockSheet, kerf: u32) -> SheetLayout {
+        let trim = sheet.trim;
+        // A trim narrower than the blade is turned into sawdust altogether.
+        let blade = kerf.min(trim);
+
+        let mut cuts = Vec::new();
+        if trim > 0 {
+            cuts.push(Cut {
+                strip: Rect {
+                    x: 0,
+                    y: trim - blade,
+                    w: sheet.length,
+                    h: blade,
+                },
+                runs_down: false,
+            });
+            cuts.push(Cut {
+                strip: Rect {
+                    x: trim - blade,
+                    y: trim,
+                    w: blade,
+                    h: sheet.width - trim,
+                },
+                runs_down: true,
+            });
+        }
+
         SheetLayout {
             length: sheet.length,
             width: sheet.width,
             thickness: sheet.thickness,
             bought: sheet.bought,
+            trim,
             placed: Vec::new(),
-            cuts: Vec::new(),
+            cuts,
             offcuts: vec![Rect {
-                x: 0,
-                y: 0,
-                w: sheet.length,
-                h: sheet.width,
+                x: trim,
+                y: trim,
+                w: sheet.length - trim,
+                h: sheet.width - trim,
             }],
         }
     }
@@ -799,6 +855,8 @@ mod tests {
     /// Makes the cuts on a sheet one after another, the way you would at the
     /// saw, and returns the pieces of wood you end up holding. Panics if a
     /// cut could not be made: every cut must cross one piece from edge to edge.
+    /// Pieces of no size are left out: a cut that only shaves an edge leaves
+    /// nothing on that side of the blade.
     fn saw_up(sheet: &SheetLayout, kerf: u32) -> Vec<Rect> {
         let mut pieces = vec![Rect {
             x: 0,
@@ -807,19 +865,26 @@ mod tests {
             h: sheet.width,
         }];
 
+        // Whether a blade that removes `blade` millimetres from `start` on
+        // lands inside a piece that begins at `piece_start` and is
+        // `piece_size` wide. It may shave the piece's near edge, but only if
+        // it removes something: a cut that changes nothing is a mistake.
+        let lands_on = |start: u32, blade: u32, piece_start: u32, piece_size: u32| {
+            let shaves_near_edge = start == piece_start && blade > 0;
+            (start > piece_start || shaves_near_edge) && start + blade <= piece_start + piece_size
+        };
+
         for (number, cut) in sheet.cuts.iter().enumerate() {
             let strip = cut.strip;
             let crossed = pieces.iter().position(|piece| {
                 if cut.runs_down {
                     strip.y == piece.y
                         && strip.h == piece.h
-                        && strip.x > piece.x
-                        && strip.x + strip.w <= piece.x + piece.w
+                        && lands_on(strip.x, strip.w, piece.x, piece.w)
                 } else {
                     strip.x == piece.x
                         && strip.w == piece.w
-                        && strip.y > piece.y
-                        && strip.y + strip.h <= piece.y + piece.h
+                        && lands_on(strip.y, strip.h, piece.y, piece.h)
                 }
             });
             let Some(index) = crossed else {
@@ -860,22 +925,26 @@ mod tests {
                     strip.h,
                 )
             };
-            pieces.push(near);
-            if far.area() > 0 {
+            if near.area() > 0 && far.area() > 0 {
                 assert_eq!(
                     blade,
                     kerf,
                     "cut {} leaves wood on both sides, so it must be a full kerf wide",
                     number + 1
                 );
-                pieces.push(far);
+            }
+            for side in [near, far] {
+                if side.area() > 0 {
+                    pieces.push(side);
+                }
             }
         }
         pieces
     }
 
     /// Checks that sawing a layout really gives every part at its exact size,
-    /// that nothing is counted twice, and that no piece went missing.
+    /// that nothing is counted twice, that no piece went missing, and that
+    /// nothing is laid out on the edges a sheet has trimmed off.
     fn check(layout: &Layout, kerf: u32, pieces_wanted: usize) {
         let mut pieces_found = layout.unplaced.len();
 
@@ -896,13 +965,44 @@ mod tests {
                     "{placed:?} is the wrong size or was turned against the grain"
                 );
             }
-            // Each part and each offcut must be one of the sawn pieces, and
-            // there must be no sawn pieces besides those.
-            let expected = sheet
+            let parts_and_offcuts: Vec<Rect> = sheet
                 .placed
                 .iter()
                 .map(|placed| placed.rect)
-                .chain(sheet.offcuts.iter().copied());
+                .chain(sheet.offcuts.iter().copied())
+                .collect();
+            let trim = sheet.trim;
+            for rect in &parts_and_offcuts {
+                assert!(
+                    rect.x >= trim && rect.y >= trim,
+                    "{rect:?} reaches into the {trim} mm trimmed off the top and the left"
+                );
+            }
+
+            // Trimming gives two strips of waste, each narrower than the
+            // trim by the width of the blade: one the whole length of the
+            // sheet, the other down what is left of the end.
+            let waste = trim - kerf.min(trim);
+            let trimmings = [
+                Rect {
+                    x: 0,
+                    y: 0,
+                    w: sheet.length,
+                    h: waste,
+                },
+                Rect {
+                    x: 0,
+                    y: trim,
+                    w: waste,
+                    h: sheet.width - trim,
+                },
+            ];
+
+            // Each part, each offcut and each trimming must be one of the
+            // sawn pieces, and there must be no sawn pieces besides those.
+            let expected = parts_and_offcuts
+                .into_iter()
+                .chain(trimmings.into_iter().filter(|strip| strip.area() > 0));
             for rect in expected {
                 let Some(index) = sawn.iter().position(|piece| *piece == rect) else {
                     panic!("{rect:?} does not come off the saw: {sawn:?}");
@@ -973,6 +1073,121 @@ mod tests {
         let kept = layout_for("sheet, 300, 500\npart, Door, 500, 300, grain");
         assert!(kept.sheets.is_empty());
         assert_eq!(kept.unplaced.len(), 1);
+    }
+
+    #[test]
+    fn a_new_sheet_is_laid_out_inside_its_two_trimming_cuts() {
+        let layout = layout_for("trim, 10\nsheet, 1000, 500, buy\npart, Top, 600, 300");
+        let sheet = &layout.sheets[0];
+
+        assert_eq!(
+            sheet.placed[0].rect,
+            Rect {
+                x: 10,
+                y: 10,
+                w: 600,
+                h: 300
+            }
+        );
+        // The first cut runs the whole length, the second across what is
+        // left of the end. The blade's 3 mm lie just outside the 10 mm mark.
+        assert_eq!(
+            sheet.cuts[0].strip,
+            Rect {
+                x: 0,
+                y: 7,
+                w: 1000,
+                h: 3
+            }
+        );
+        assert!(!sheet.cuts[0].runs_down);
+        assert_eq!(
+            sheet.cuts[1].strip,
+            Rect {
+                x: 7,
+                y: 10,
+                w: 3,
+                h: 490
+            }
+        );
+        assert!(sheet.cuts[1].runs_down);
+        check(&layout, 3, 1);
+    }
+
+    #[test]
+    fn the_trim_is_counted_when_fitting_parts() {
+        // Two 600 mm parts, one 3 mm cut and 10 mm of trim need 1213 mm.
+        let fits = layout_for("trim, 10\nsheet, 1213, 510, trim\npart, Shelf, 600, 500, 2");
+        assert!(fits.unplaced.is_empty());
+        check(&fits, 3, 2);
+
+        let one_short = layout_for("trim, 10\nsheet, 1212, 510, trim\npart, Shelf, 600, 500, 2");
+        assert_eq!(one_short.unplaced.len(), 1);
+        check(&one_short, 3, 2);
+    }
+
+    #[test]
+    fn a_sheet_is_not_started_for_a_part_that_only_fits_it_untrimmed() {
+        let layout = layout_for("trim, 10\nsheet, 2440, 1220, buy\npart, Long, 2440, 300");
+        assert!(layout.sheets.is_empty());
+        assert_eq!(layout.unplaced.len(), 1);
+    }
+
+    #[test]
+    fn only_new_sheets_are_trimmed() {
+        // The sheet you have does not say `trim`, so it is used edge to edge.
+        let layout = layout_for("trim, 10\nsheet, 800, 400\npart, Top, 800, 400");
+        assert!(layout.unplaced.is_empty());
+        assert_eq!(layout.sheets[0].trim, 0);
+        assert!(layout.sheets[0].cuts.is_empty());
+
+        // Of two sheets you have, the offcut is used as it is and the one
+        // that says `trim` loses its edges.
+        let layout = layout_for(
+            "trim, 10\nsheet, 1200, 600\nsheet, 2440, 1220, trim\n\
+             part, Panel, 1200, 600\npart, Side, 2000, 700",
+        );
+        assert!(layout.unplaced.is_empty());
+        let mut trims: Vec<(u32, u32)> = layout
+            .sheets
+            .iter()
+            .map(|sheet| (sheet.length, sheet.trim))
+            .collect();
+        trims.sort();
+        assert_eq!(trims, [(1200, 0), (2440, 10)]);
+        check(&layout, 3, 2);
+    }
+
+    #[test]
+    fn a_trim_thinner_than_the_blade_is_all_sawdust() {
+        let layout = layout_for("kerf, 3\ntrim, 2\nsheet, 1000, 500, buy\npart, Top, 600, 300");
+        let sheet = &layout.sheets[0];
+        assert_eq!(
+            sheet.cuts[0].strip,
+            Rect {
+                x: 0,
+                y: 0,
+                w: 1000,
+                h: 2
+            }
+        );
+        assert_eq!((sheet.placed[0].rect.x, sheet.placed[0].rect.y), (2, 2));
+        check(&layout, 3, 1);
+    }
+
+    #[test]
+    fn the_bookcase_is_laid_out_inside_a_10_mm_trim() {
+        let job = input::parse(include_str!("../examples/bookcase.txt")).unwrap();
+        let layout = best_layout(&job);
+
+        assert_eq!(layout.sheets.len(), 2);
+        for sheet in &layout.sheets {
+            assert_eq!(sheet.trim, 10);
+            for placed in &sheet.placed {
+                assert!(placed.rect.x >= 10 && placed.rect.y >= 10, "{placed:?}");
+            }
+        }
+        check(&layout, job.kerf, 10);
     }
 
     /// Lists the sheets a layout cuts as (length, width, bought), sorted so
@@ -1171,16 +1386,19 @@ mod tests {
         let mut jobs = Vec::new();
         for _ in 0..count {
             let kerf = random(6);
-            let sheet = |length, width, bought| StockSheet {
+            let sheet = |length, width, bought, trim| StockSheet {
                 length,
                 width,
                 thickness: None,
                 bought,
+                trim,
             };
+            // The bought sheet gets a trim, sometimes none and sometimes one
+            // thinner than the blade.
             let stock = vec![
-                sheet(2440, 1220, false),
-                sheet(2440, 1220, true),
-                sheet(1200 + random(400), 500 + random(300), false),
+                sheet(2440, 1220, false, 0),
+                sheet(2440, 1220, true, random(25)),
+                sheet(1200 + random(400), 500 + random(300), false, 0),
             ];
             let pieces: Vec<Piece> = (0..5 + random(30))
                 .map(|number| Piece {

@@ -1,10 +1,13 @@
-//! Reads the job file: the blade width, the sheets on hand and the parts wanted.
+//! Reads the job file: the blade width, the trim taken off new sheets, the
+//! sheets on hand and the parts wanted.
 //!
 //! The file is plain text with one item per line and commas between fields:
 //!
 //! ```text
 //! kerf,  3
+//! trim,  10
 //! sheet, 2440, 1220, buy, 18mm
+//! sheet, 2440, 1220, 1,   18mm, trim
 //! sheet, 1200, 600,  2,   18mm
 //! sheet, 2440, 1220, buy, 6mm
 //! part,  Side, 720, 560, 2, 18mm, grain
@@ -12,8 +15,8 @@
 //! ```
 //!
 //! The first fields of a line are fixed. The ones after the width are all
-//! optional and can come in any order: a count, a thickness, `buy` or `grain`.
-//! Capitals do not matter in the fixed words (`Sheet`, `BUY`, `18MM`).
+//! optional and can come in any order: a count, a thickness, `buy`, `trim` or
+//! `grain`. Capitals do not matter in the fixed words (`Sheet`, `BUY`, `18MM`).
 
 /// The blade width used when the file has no `kerf` line.
 const DEFAULT_KERF: u32 = 3;
@@ -21,6 +24,7 @@ const DEFAULT_KERF: u32 = 3;
 /// Limits that keep a typing slip (an extra zero or two) from producing a
 /// nonsense job, and keep the arithmetic well inside what a `u32` can hold.
 const MAX_KERF: u32 = 50;
+const MAX_TRIM: u32 = 500;
 const MAX_SIZE: u32 = 100_000;
 const MAX_COUNT: u32 = 10_000;
 const MAX_THICKNESS: f64 = 1000.0;
@@ -33,6 +37,9 @@ pub struct SheetSpec {
     pub supply: Supply,
     /// How thick the sheet is, or `None` when the line does not say.
     pub thickness: Option<f64>,
+    /// True when the line says `trim`: a sheet you have that still has its
+    /// factory edges. A sheet to buy is trimmed whether it says so or not.
+    pub says_trim: bool,
 }
 
 /// How many sheets of one kind there are.
@@ -60,14 +67,28 @@ pub struct PartSpec {
 /// Everything the job file says.
 pub struct Job {
     pub kerf: u32,
+    /// How far in from the factory edge a new sheet is trimmed before
+    /// anything is cut from it, or `None` when the file has no `trim` line.
+    pub trim: Option<u32>,
     pub sheets: Vec<SheetSpec>,
     pub parts: Vec<PartSpec>,
+}
+
+impl Job {
+    /// How much comes off one long edge and one end of this sheet before
+    /// anything else is cut: the trim for a new sheet, nothing for a sheet
+    /// that is used as it is.
+    pub fn trim_of(&self, sheet: &SheetSpec) -> u32 {
+        let new = sheet.supply == Supply::Buy || sheet.says_trim;
+        if new { self.trim.unwrap_or(0) } else { 0 }
+    }
 }
 
 /// Turns the text of a job file into a `Job`, or explains what is wrong.
 pub fn parse(text: &str) -> Result<Job, String> {
     let mut job = Job {
         kerf: DEFAULT_KERF,
+        trim: None,
         sheets: Vec::new(),
         parts: Vec::new(),
     };
@@ -82,6 +103,24 @@ pub fn parse(text: &str) -> Result<Job, String> {
     }
     if job.parts.is_empty() {
         return Err("there are no parts; add a line like `part, Shelf, 560, 400`".to_string());
+    }
+
+    // The `trim` line may come after the sheets it applies to, so these two
+    // checks have to wait until the whole file has been read.
+    if job.trim.is_none() && job.sheets.iter().any(|sheet| sheet.says_trim) {
+        return Err(
+            "a sheet says `trim`, but no line says how much to trim; add one like `trim, 10`"
+                .to_string(),
+        );
+    }
+    for sheet in &job.sheets {
+        let trim = job.trim_of(sheet);
+        if trim >= sheet.length || trim >= sheet.width {
+            return Err(format!(
+                "a trim of {trim} leaves nothing of the {} × {} sheet",
+                sheet.length, sheet.width
+            ));
+        }
     }
     Ok(job)
 }
@@ -104,6 +143,8 @@ fn parse_line(line: &str, job: &mut Job) -> Result<(), String> {
 
         ("kerf", [width]) => job.kerf = number(width, "the kerf", 0, MAX_KERF)?,
 
+        ("trim", [amount]) => job.trim = Some(number(amount, "the trim", 0, MAX_TRIM)?),
+
         ("sheet", [length, width, options @ ..]) => {
             let options = read_options(options)?;
             if options.grain {
@@ -121,6 +162,7 @@ fn parse_line(line: &str, job: &mut Job) -> Result<(), String> {
                 width: number(width, "the width", 1, MAX_SIZE)?,
                 supply,
                 thickness: options.thickness,
+                says_trim: options.trim,
             });
         }
 
@@ -143,6 +185,9 @@ fn parse_line(line: &str, job: &mut Job) -> Result<(), String> {
             if options.buy {
                 return Err("only a sheet can say `buy`".to_string());
             }
+            if options.trim {
+                return Err("only a sheet can say `trim`".to_string());
+            }
             job.parts.push(PartSpec {
                 name: name.to_string(),
                 length: number(length, "the length", 1, MAX_SIZE)?,
@@ -154,6 +199,7 @@ fn parse_line(line: &str, job: &mut Job) -> Result<(), String> {
         }
 
         ("kerf", _) => return Err("write the kerf like `kerf, 3`".to_string()),
+        ("trim", _) => return Err("write the trim like `trim, 10`".to_string()),
         ("sheet", _) => {
             return Err(
                 "write a sheet like `sheet, 2440, 1220, 2` or `sheet, 2440, 1220, buy`".to_string(),
@@ -162,7 +208,7 @@ fn parse_line(line: &str, job: &mut Job) -> Result<(), String> {
         ("part", _) => return Err("write a part like `part, Shelf, 560, 400, 2`".to_string()),
         _ => {
             return Err(format!(
-                "expected `kerf`, `sheet` or `part` before the first comma, but found `{}`",
+                "expected `kerf`, `trim`, `sheet` or `part` before the first comma, but found `{}`",
                 fields[0]
             ));
         }
@@ -176,20 +222,23 @@ struct Options {
     count: Option<u32>,
     thickness: Option<f64>,
     buy: bool,
+    trim: bool,
     grain: bool,
 }
 
 /// Works out what each optional field is from the way it is written:
-/// `buy` and `grain` are words, a thickness ends in `mm`, and anything else
-/// has to be a count. Capitals do not matter in the words or in `mm`.
+/// `buy`, `trim` and `grain` are words, a thickness ends in `mm`, and anything
+/// else has to be a count. Capitals do not matter in the words or in `mm`.
 fn read_options(fields: &[&str]) -> Result<Options, String> {
-    // `Options::default()` starts with no count, no thickness and both words off.
+    // `Options::default()` starts with no count, no thickness and every word off.
     let mut options = Options::default();
 
     for field in fields {
         let lower_case = field.to_lowercase();
         if lower_case == "buy" {
             options.buy = true;
+        } else if lower_case == "trim" {
+            options.trim = true;
         } else if lower_case == "grain" {
             options.grain = true;
         } else if let Some(millimetres) = lower_case.strip_suffix("mm") {
@@ -360,7 +409,7 @@ mod tests {
     fn a_mistyped_word_is_quoted_as_it_was_typed() {
         assert_eq!(
             error_for("Shet, 2440, 1220"),
-            "line 1: expected `kerf`, `sheet` or `part` before the first comma, but found `Shet`"
+            "line 1: expected `kerf`, `trim`, `sheet` or `part` before the first comma, but found `Shet`"
         );
         assert_eq!(
             error_for("sheet, 2440, 1220, Thin MM"),
@@ -372,6 +421,44 @@ mod tests {
     fn kerf_is_three_unless_the_file_says_otherwise() {
         let job = parse("sheet, 2440, 1220\npart, Shelf, 560, 400").unwrap();
         assert_eq!(job.kerf, 3);
+    }
+
+    #[test]
+    fn the_trim_goes_to_sheets_to_buy_and_sheets_that_say_trim() {
+        // The `trim` line comes last to show that its place does not matter.
+        let job = parse(
+            "sheet, 2440, 1220, buy\n\
+             sheet, 2440, 1220, 2, Trim\n\
+             sheet, 1200, 600\n\
+             part, Shelf, 560, 400\n\
+             TRIM, 10\n",
+        )
+        .unwrap();
+
+        assert_eq!(job.trim, Some(10));
+        let trims: Vec<u32> = job.sheets.iter().map(|sheet| job.trim_of(sheet)).collect();
+        assert_eq!(trims, [10, 10, 0]);
+    }
+
+    #[test]
+    fn nothing_is_trimmed_unless_the_file_says_how_much() {
+        let job = parse("sheet, 2440, 1220, buy\npart, Shelf, 560, 400").unwrap();
+        assert_eq!(job.trim, None);
+        assert_eq!(job.trim_of(&job.sheets[0]), 0);
+    }
+
+    #[test]
+    fn a_trim_that_cannot_be_carried_out_is_refused() {
+        assert_eq!(
+            error_for("sheet, 2440, 1220, trim\npart, Shelf, 560, 400"),
+            "a sheet says `trim`, but no line says how much to trim; add one like `trim, 10`"
+        );
+        assert_eq!(
+            error_for("trim, 300\nsheet, 1200, 300, buy\npart, Shelf, 560, 200"),
+            "a trim of 300 leaves nothing of the 1200 × 300 sheet"
+        );
+        // The same small sheet is fine when it is not one that gets trimmed.
+        assert!(parse("trim, 300\nsheet, 1200, 300\npart, Shelf, 560, 200").is_ok());
     }
 
     /// Returns the error message for a job file that should be rejected.
@@ -454,7 +541,16 @@ mod tests {
             ),
             (
                 "sheet 2440 1220",
-                "line 3: expected `kerf`, `sheet` or `part` before the first comma, but found `sheet 2440 1220`",
+                "line 3: expected `kerf`, `trim`, `sheet` or `part` before the first comma, but found `sheet 2440 1220`",
+            ),
+            ("trim, 10, 20", "line 3: write the trim like `trim, 10`"),
+            (
+                "trim, 9.5",
+                "line 3: the trim must be a whole number, but found `9.5`",
+            ),
+            (
+                "part, Shelf, 560, 400, trim",
+                "line 3: only a sheet can say `trim`",
             ),
         ] {
             assert_eq!(error_for(&format!("{two_good_lines}{bad_line}")), expected);

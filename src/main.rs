@@ -157,14 +157,20 @@ fn reason_not_cut(job: &Job, piece: &Piece) -> String {
         .iter()
         .filter(|sheet| sheet.thickness == piece.thickness)
         .collect();
-    let fits_one = right_thickness
+    let fits_one_untrimmed = right_thickness
         .iter()
         .any(|sheet| piece.fits_sheet(sheet.length, sheet.width));
+    let fits_one = right_thickness.iter().any(|sheet| {
+        let trim = job.trim_of(sheet);
+        piece.fits_sheet(sheet.length - trim, sheet.width - trim)
+    });
 
     if right_thickness.is_empty() {
         format!("the job lists no {sheets}")
-    } else if !fits_one {
+    } else if !fits_one_untrimmed {
         format!("too big for your {sheets}")
+    } else if !fits_one {
+        format!("too big for your {sheets} once their edges are trimmed")
     } else {
         format!("no room left on your {sheets}")
     }
@@ -249,6 +255,15 @@ mod tests {
                 "NOT CUT: 1 × Plinth (2000 × 100), too big for your sheets without a thickness.",
                 "NOT CUT: 1 × Shelf (600 × 400), no room left on your 18 mm sheets.",
             ]
+        );
+    }
+
+    #[test]
+    fn says_when_a_part_only_fits_a_sheet_before_it_is_trimmed() {
+        let summary = summary_for("trim, 10\nsheet, 2440, 1220, buy\npart, Long, 2440, 300");
+        assert_eq!(
+            summary.last().unwrap(),
+            "NOT CUT: 1 × Long (2440 × 300), too big for your sheets once their edges are trimmed."
         );
     }
 

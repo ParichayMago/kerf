@@ -9,7 +9,8 @@ blade (the kerf) is counted for every cut.
 Write the job in a text file. There are three to copy from:
 [examples/cabinet.txt](examples/cabinet.txt),
 [examples/utility-room.txt](examples/utility-room.txt) and
-[examples/bookcase.txt](examples/bookcase.txt), which uses two thicknesses.
+[examples/bookcase.txt](examples/bookcase.txt), which uses two thicknesses and
+trims the edges of new sheets.
 
 ```text
 kerf, 3
@@ -43,6 +44,15 @@ job file: `utility-room.txt` prints as "utility-room, sheet 2 of 4". If the page
 
 - Every size is in whole millimetres. If your blade is 3.2 mm, write `kerf, 4`.
 - Leave out the `kerf` line and 3 mm is used.
+- If you saw the factory edges off a new sheet before cutting parts from it,
+  say how far in you cut: `trim, 10`. One long edge and one end are trimmed,
+  and the parts are laid out inside those two cuts. The 10 mm is measured to
+  the edge you keep, so the blade's width comes out of the strip you throw
+  away and a 2440 × 1220 sheet leaves 2430 × 1210 to cut from.
+- Every sheet to `buy` is trimmed. A sheet you already have is used right up
+  to its edges, as an offcut should be, unless its line says `trim`:
+  `sheet, 2440, 1220, 2, trim`. Leave out the `trim` line and nothing is
+  trimmed.
 - "How many" is optional and means 1 when left out.
 - Sheets and parts can say how thick they are: `sheet, 2440, 1220, buy, 6mm`
   and `part, Back, 1790, 590, 6mm`. A part is only cut from sheets of its own
@@ -51,15 +61,16 @@ job file: `utility-room.txt` prints as "utility-room, sheet 2 of 4". If the page
   a decimal point, such as `5.5mm`.
 - Lines that give no thickness only go with each other, so a job in a single
   thickness does not need to mention it.
-- The fields after the width (how many, thickness, `buy`, `grain`) can come in
-  any order.
+- The fields after the width (how many, thickness, `buy`, `trim`, `grain`) can
+  come in any order.
 - Write `buy` as a sheet's "how many" when you have not bought it yet. The
   program then works out how many of that sheet the job needs and tells you.
   Sheets you already have are used first whenever that means buying less.
 - Length is the direction of the grain, for sheets and parts alike. Parts may
   be turned sideways to save material unless the line ends in `grain`.
 - Anything after a `#` is ignored.
-- Capitals do not matter in `kerf`, `sheet`, `part`, `buy`, `grain` and `mm`.
+- Capitals do not matter in `kerf`, `trim`, `sheet`, `part`, `buy`, `grain` and
+  `mm`.
 
 ## Reading the diagrams
 
@@ -67,6 +78,9 @@ job file: `utility-room.txt` prints as "utility-room, sheet 2 of 4". If the page
 - Red lines are saw cuts. Every cut runs straight across a piece from edge to
   edge, so make them in the numbered order: each one cuts a piece that the
   earlier cuts have already freed.
+- On a sheet that gets trimmed, cuts 1 and 2 are the trimming cuts: along the
+  top edge of the drawing, then across its left end. The line under the
+  drawing says how far in they are. Everything else lies inside them.
 - Dashed rectangles are offcuts, with their sizes.
 - Sheets you still have to buy are marked "(to buy)".
 - Parts that could not be fitted are listed in red at the top of the page.

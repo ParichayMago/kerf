@@ -5,7 +5,7 @@
 //! are the same numbers the layout holds; the browser scales it to the page.
 //! When printed, every sheet gets a page of its own, turned sideways.
 
-use crate::layout::{Layout, Rect, SheetLayout, tally};
+use crate::layout::{Cut, Layout, Rect, SheetLayout, tally};
 
 /// The space a drawing gets when printed: the width of A4 paper turned
 /// sideways, inside 10 mm margins, and the height left over once the heading
@@ -82,8 +82,17 @@ pub fn page(job_name: &str, layout: &Layout, summary: &[String]) -> String {
             .into_iter()
             .map(|(count, label)| format!("{count} × {label}"))
             .collect();
+        // The trimming cuts are the first two on a sheet that has them.
+        let trimming = if sheet.trim > 0 {
+            format!(
+                "First trim {} mm off the top edge and the left end (cuts 1 and 2).<br>\n",
+                sheet.trim
+            )
+        } else {
+            String::new()
+        };
         html.push_str(&format!(
-            "<p>Parts: {}</p>\n</section>\n",
+            "<p>{trimming}Parts: {}</p>\n</section>\n",
             escape(&parts.join(", "))
         ));
     }
@@ -102,7 +111,20 @@ fn drawing(sheet: &SheetLayout) -> String {
     let text_size = PRINT_TEXT / paper_scale;
     let number_size = text_size * 1.15;
     let circle_radius = text_size * 0.8;
-    let margin = text_size / 2.0;
+
+    // The border left around the sheet. A cut's number is a circle centred
+    // on its line, and the two trimming cuts run so close to the top and
+    // left edges that their circles reach past them. On a trimmed sheet the
+    // border has to be wide enough to show those circles and their outlines
+    // whole.
+    let mut margin = text_size / 2.0;
+    if sheet.trim > 0 {
+        for cut in &sheet.cuts[..2] {
+            let (start, _, _) = cut_line(cut);
+            let from_edge = if cut.runs_down { start.0 } else { start.1 };
+            margin = margin.max(circle_radius + 2.0 - from_edge);
+        }
+    }
 
     let mut svg = String::new();
     svg.push_str(&format!(
@@ -147,22 +169,7 @@ fn drawing(sheet: &SheetLayout) -> String {
     // Cuts go on top: a red line down the middle of the strip the blade
     // removes, with the cut's number in a circle on the line.
     for (index, cut) in sheet.cuts.iter().enumerate() {
-        let strip = cut.strip;
-        let (start, end, thickness) = if cut.runs_down {
-            let x = strip.x as f64 + strip.w as f64 / 2.0;
-            (
-                (x, strip.y as f64),
-                (x, (strip.y + strip.h) as f64),
-                strip.w,
-            )
-        } else {
-            let y = strip.y as f64 + strip.h as f64 / 2.0;
-            (
-                (strip.x as f64, y),
-                ((strip.x + strip.w) as f64, y),
-                strip.h,
-            )
-        };
+        let (start, end, thickness) = cut_line(cut);
         let (x, y) = number_position(start, end, circle_radius, &labels, &numbers);
         numbers.push(Patch::centred(
             x,
@@ -188,6 +195,27 @@ fn drawing(sheet: &SheetLayout) -> String {
 
     svg.push_str("</svg>\n");
     svg
+}
+
+/// The line that stands for a cut: where it starts and ends, down the middle
+/// of the strip the blade removes, and how wide that strip is.
+fn cut_line(cut: &Cut) -> ((f64, f64), (f64, f64), u32) {
+    let strip = cut.strip;
+    if cut.runs_down {
+        let x = strip.x as f64 + strip.w as f64 / 2.0;
+        (
+            (x, strip.y as f64),
+            (x, (strip.y + strip.h) as f64),
+            strip.w,
+        )
+    } else {
+        let y = strip.y as f64 + strip.h as f64 / 2.0;
+        (
+            (strip.x as f64, y),
+            ((strip.x + strip.w) as f64, y),
+            strip.h,
+        )
+    }
 }
 
 fn rectangle(class: &str, rect: &Rect) -> String {
@@ -411,6 +439,46 @@ mod tests {
                 "{length} × {width}: part names are {part_name:.1} mm"
             );
         }
+    }
+
+    #[test]
+    fn the_numbers_of_the_trimming_cuts_are_shown_whole_and_stay_readable() {
+        let job = input::parse("trim, 10\nsheet, 2440, 1220, buy\npart, Panel, 1220, 610").unwrap();
+        let svg = drawing(&best_layout(&job).sheets[0]);
+        let view_box = numbers_in(&svg, "<svg", "viewBox");
+
+        // Cut 1 runs along the top edge, 10 mm in. Its circle is far bigger
+        // than that, so it reaches above the sheet but must stay in the picture.
+        let middle = numbers_in(&svg, "<circle", "cy")[0];
+        let radius = numbers_in(&svg, "<circle", "r")[0];
+        assert!(middle - radius < 0.0, "the circle reaches above the sheet");
+        assert!(
+            middle - radius > view_box[1],
+            "the circle's top at {:.1} is cut off by the picture's edge at {:.1}",
+            middle - radius,
+            view_box[1]
+        );
+
+        let paper_scale = (PRINT_WIDTH / view_box[2]).min(PRINT_HEIGHT / view_box[3]);
+        let cut_number = numbers_in(&svg, "<circle", "font-size")[0] * paper_scale;
+        assert!(cut_number >= 4.0, "cut numbers are {cut_number:.1} mm");
+    }
+
+    #[test]
+    fn a_trimmed_sheet_says_to_trim_it_first() {
+        let job = input::parse(
+            "trim, 10\nsheet, 1000, 500, buy\nsheet, 600, 300\npart, Top, 900, 400\npart, Rail, 550, 250",
+        )
+        .unwrap();
+        let html = page("shed", &best_layout(&job), &[]);
+
+        // Only the bought sheet is trimmed; the one in the garage is not.
+        assert_eq!(html.matches("<h2>").count(), 2);
+        assert_eq!(
+            html.matches("First trim 10 mm off the top edge and the left end (cuts 1 and 2).")
+                .count(),
+            1
+        );
     }
 
     #[test]
