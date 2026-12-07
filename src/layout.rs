@@ -118,6 +118,47 @@ pub struct Cut {
     /// True when the cut runs across the sheet's width (down the drawing),
     /// false when it runs along the sheet's length.
     pub runs_down: bool,
+    /// What to set the fence or the stop to: how far the cut is from the
+    /// edge named in `from`. It is measured to the side of the blade that
+    /// faces that edge, so the wood between the edge and the blade comes
+    /// out at this size. A trimming cut is the exception: it is measured to
+    /// the far side of the blade, where the edge that is kept will be.
+    pub setting: u32,
+    /// The edge of the piece being cut that the setting is measured from.
+    pub from: Edge,
+}
+
+/// An edge to measure a cut from. Which edge of the piece it is follows from
+/// the cut: its top edge, as the drawing shows it, for a cut along the sheet
+/// and its left end for a cut across. What this says is how that edge came
+/// to be there.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Edge {
+    /// It is an edge of the sheet as it came.
+    Sheet,
+    /// An earlier cut left it. The number is that cut's position in
+    /// `SheetLayout::cuts`, counting from 0.
+    Cut(usize),
+}
+
+impl Cut {
+    /// Whether the cut goes through this piece of the sheet from one edge to
+    /// the opposite one, and either splits it or takes something off it.
+    fn crosses(&self, piece: &Rect) -> bool {
+        let strip = self.strip;
+        // Look along the direction the blade travels first, then across it.
+        let (edge_to_edge, start, blade, piece_start, piece_size) = if self.runs_down {
+            let edge_to_edge = strip.y == piece.y && strip.h == piece.h;
+            (edge_to_edge, strip.x, strip.w, piece.x, piece.w)
+        } else {
+            let edge_to_edge = strip.x == piece.x && strip.w == piece.w;
+            (edge_to_edge, strip.y, strip.h, piece.y, piece.h)
+        };
+        let piece_end = piece_start + piece_size;
+        let within = start >= piece_start && start + blade <= piece_end;
+        let splits = start > piece_start && start + blade < piece_end;
+        edge_to_edge && within && (splits || blade > 0)
+    }
 }
 
 /// One strip of a sheet: what a rip frees.
@@ -177,10 +218,6 @@ struct FinishingCut {
     cut: Cut,
     /// The section it is made in.
     home: Home,
-    /// What the fence or the stop is set to for it: the size it leaves the
-    /// part it frees, along the sheet for a cut across and across the sheet
-    /// for a cut along.
-    setting: u32,
 }
 
 /// How one sheet gets cut up.
@@ -825,6 +862,8 @@ impl SheetLayout {
                     h: blade,
                 },
                 runs_down: false,
+                setting: trim,
+                from: Edge::Sheet,
             });
             cuts.push(Cut {
                 strip: Rect {
@@ -834,6 +873,8 @@ impl SheetLayout {
                     h: sheet.width - trim,
                 },
                 runs_down: true,
+                setting: trim,
+                from: Edge::Sheet,
             });
         }
 
@@ -931,7 +972,10 @@ impl SheetLayout {
             if down_first { (free.h, w) } else { (h, free.w) };
 
         // The blade removes a strip one kerf wide beside the piece. If the gap
-        // is narrower than the blade, the cut just trims the gap away.
+        // is narrower than the blade, the cut just trims the gap away. Each
+        // cut is set to the size of the piece it frees. Which edge that is
+        // measured from is not known until the cuts are in order, so `from`
+        // is only a stand-in here; `find_the_edges_to_measure_from` sets it.
         let down_cut = FinishingCut {
             cut: Cut {
                 strip: Rect {
@@ -941,9 +985,10 @@ impl SheetLayout {
                     h: down_cut_length,
                 },
                 runs_down: true,
+                setting: w,
+                from: Edge::Sheet,
             },
             home,
-            setting: w,
         };
         let along_cut = FinishingCut {
             cut: Cut {
@@ -954,9 +999,10 @@ impl SheetLayout {
                     h: kerf.min(gap_below),
                 },
                 runs_down: false,
+                setting: h,
+                from: Edge::Sheet,
             },
             home,
-            setting: h,
         };
 
         // Only the cuts that finish a section are noted here. The rip that
@@ -1033,9 +1079,10 @@ impl SheetLayout {
     /// still there.
     fn order_the_sawing(&mut self, kerf: u32) {
         let left = self.trim;
+        // A rip is set to the width of the strip it frees and a cross-cut to
+        // the length of its section. As in `place`, `from` is a stand-in.
         let mut rips = Vec::new();
-        // Each cross-cut together with the length of the section it frees.
-        let mut cross_cuts: Vec<(u32, Cut)> = Vec::new();
+        let mut cross_cuts = Vec::new();
 
         // `sort_by_key` keeps equal things in the order they were in, and
         // `Reverse` turns smallest first into biggest first.
@@ -1064,6 +1111,8 @@ impl SheetLayout {
                         h: kerf.min(gap_below),
                     },
                     runs_down: false,
+                    setting: strip.width,
+                    from: Edge::Sheet,
                 });
             }
 
@@ -1078,7 +1127,7 @@ impl SheetLayout {
                 // The cross-cut at the end of the section, on the same terms.
                 let gap_right = self.length - (start + section.length);
                 if gap_right > 0 {
-                    let cut = Cut {
+                    cross_cuts.push(Cut {
                         strip: Rect {
                             x: start + section.length,
                             y: top,
@@ -1086,8 +1135,9 @@ impl SheetLayout {
                             h: strip.width,
                         },
                         runs_down: true,
-                    };
-                    cross_cuts.push((section.length, cut));
+                        setting: section.length,
+                        from: Edge::Sheet,
+                    });
                 }
                 start += section.length + kerf;
             }
@@ -1129,10 +1179,105 @@ impl SheetLayout {
         // listed, strip by strip down the sheet. Sections get shorter along
         // every strip, so each cross-cut still comes after the one before it
         // on the same strip.
-        cross_cuts.sort_by_key(|&(length, _)| Reverse(length));
+        cross_cuts.sort_by_key(|cut| Reverse(cut.setting));
         self.cuts.extend(rips);
-        self.cuts.extend(cross_cuts.into_iter().map(|(_, cut)| cut));
+        self.cuts.extend(cross_cuts);
         self.order_the_finishing_cuts();
+        self.find_the_edges_to_measure_from();
+    }
+
+    /// Works out which edge each cut is measured from. It makes the cuts one
+    /// after another on a model of the sheet, keeping track of which cut left
+    /// the top edge and the left end of every piece.
+    fn find_the_edges_to_measure_from(&mut self) {
+        /// A piece of the sheet part-way through the sawing.
+        #[derive(Clone, Copy)]
+        struct Board {
+            rect: Rect,
+            /// How its top edge came to be there.
+            top: Edge,
+            /// How its left end came to be there.
+            left: Edge,
+        }
+
+        let mut boards = vec![Board {
+            rect: Rect {
+                x: 0,
+                y: 0,
+                w: self.length,
+                h: self.width,
+            },
+            top: Edge::Sheet,
+            left: Edge::Sheet,
+        }];
+
+        for (number, cut) in self.cuts.iter_mut().enumerate() {
+            let strip = cut.strip;
+            let index = boards
+                .iter()
+                .position(|board| cut.crosses(&board.rect))
+                .expect("every cut crosses one piece of the sheet from edge to edge");
+            let board = boards.remove(index);
+
+            // The board falls into a near piece, which keeps the edge the
+            // cut was measured from, and a far piece, whose edge on that
+            // side is the one this cut leaves.
+            let (near, far) = if cut.runs_down {
+                cut.from = board.left;
+                let far_x = strip.x + strip.w;
+                let near = Rect {
+                    w: strip.x - board.rect.x,
+                    ..board.rect
+                };
+                let far = Rect {
+                    x: far_x,
+                    w: board.rect.x + board.rect.w - far_x,
+                    ..board.rect
+                };
+                let left = Edge::Cut(number);
+                (
+                    Board {
+                        rect: near,
+                        ..board
+                    },
+                    Board {
+                        rect: far,
+                        left,
+                        ..board
+                    },
+                )
+            } else {
+                cut.from = board.top;
+                let far_y = strip.y + strip.h;
+                let near = Rect {
+                    h: strip.y - board.rect.y,
+                    ..board.rect
+                };
+                let far = Rect {
+                    y: far_y,
+                    h: board.rect.y + board.rect.h - far_y,
+                    ..board.rect
+                };
+                let top = Edge::Cut(number);
+                (
+                    Board {
+                        rect: near,
+                        ..board
+                    },
+                    Board {
+                        rect: far,
+                        top,
+                        ..board
+                    },
+                )
+            };
+            // A cut that only shaves an edge leaves nothing on one side.
+            for piece in [near, far] {
+                if piece.rect.area() > 0 {
+                    boards.push(piece);
+                }
+            }
+        }
     }
 
     /// Moves the finishing cuts into `cuts`, with those that share a setting
@@ -1161,7 +1306,7 @@ impl SheetLayout {
 
         // Two cuts share a setting when they run the same way and leave the
         // same size.
-        let setup = |cut: &FinishingCut| (cut.cut.runs_down, cut.setting);
+        let setup = |cut: &FinishingCut| (cut.cut.runs_down, cut.cut.setting);
 
         while !queues.is_empty() {
             // Choose the setting that the most sections are waiting for. Every
@@ -1373,6 +1518,53 @@ mod tests {
         }
     }
 
+    /// Checks what each cut says about setting it up against where the cuts
+    /// are: the setting is what `saw_up` measured, and the edge it names is
+    /// that far away and long enough to measure from.
+    fn check_measurements(sheet: &SheetLayout, settings: &[u32]) {
+        for (number, cut) in sheet.cuts.iter().enumerate() {
+            let trimming = sheet.trim > 0 && number < 2;
+            let name = format!("cut {} ({cut:?})", number + 1);
+
+            // A trimming cut is measured to the edge that is kept, every
+            // other cut to the side of the blade nearer the edge it names.
+            let (near_side, far_side, start, end) = if cut.runs_down {
+                let strip = cut.strip;
+                (strip.x, strip.x + strip.w, strip.y, strip.y + strip.h)
+            } else {
+                let strip = cut.strip;
+                (strip.y, strip.y + strip.h, strip.x, strip.x + strip.w)
+            };
+            let measured_to = if trimming { far_side } else { near_side };
+            if trimming {
+                assert_eq!(cut.setting, sheet.trim, "{name}");
+            } else {
+                assert_eq!(cut.setting, settings[number], "{name}");
+            }
+
+            match cut.from {
+                Edge::Sheet => assert_eq!(measured_to, cut.setting, "{name}"),
+                Edge::Cut(earlier) => {
+                    assert!(earlier < number, "{name} is measured from a later cut");
+                    let earlier = &sheet.cuts[earlier];
+                    assert_eq!(earlier.runs_down, cut.runs_down, "{name}");
+                    let (edge, edge_start, edge_end) = if earlier.runs_down {
+                        let strip = earlier.strip;
+                        (strip.x + strip.w, strip.y, strip.y + strip.h)
+                    } else {
+                        let strip = earlier.strip;
+                        (strip.y + strip.h, strip.x, strip.x + strip.w)
+                    };
+                    assert_eq!(edge + cut.setting, measured_to, "{name}");
+                    assert!(
+                        edge_start <= start && end <= edge_end,
+                        "{name} is measured from an edge that does not reach it: {earlier:?}"
+                    );
+                }
+            }
+        }
+    }
+
     /// Checks that sawing a layout really gives every part at its exact size,
     /// that nothing is counted twice, that no piece went missing, and that
     /// nothing is laid out on the edges a sheet has trimmed off.
@@ -1382,6 +1574,7 @@ mod tests {
         for sheet in &layout.sheets {
             let (mut sawn, settings) = saw_up(sheet, kerf);
             check_order_of_cuts(sheet, &settings);
+            check_measurements(sheet, &settings);
             pieces_found += sheet.placed.len();
 
             for placed in &sheet.placed {
@@ -1631,6 +1824,48 @@ mod tests {
             let in_last_strip = placed.rect.y == 909;
             assert_eq!(placed.piece.width == 290, in_last_strip, "{placed:?}");
         }
+    }
+
+    /// Lists what each cut on a sheet says about setting it up.
+    fn measurements(sheet: &SheetLayout) -> Vec<(u32, Edge)> {
+        sheet
+            .cuts
+            .iter()
+            .map(|cut| (cut.setting, cut.from))
+            .collect()
+    }
+
+    #[test]
+    fn every_cut_says_what_to_set_and_which_edge_to_measure_from() {
+        // Cuts are counted from 0 here, so `Edge::Cut(0)` is cut 1 on the page.
+        let trimmed = layout_for("trim, 10\nsheet, 1000, 500, buy\npart, Top, 600, 300");
+        assert_eq!(
+            measurements(&trimmed.sheets[0]),
+            [
+                // The two trimming cuts, each 10 in from a factory edge.
+                (10, Edge::Sheet),
+                (10, Edge::Sheet),
+                // The rip, from the long edge the first trimming cut left.
+                (300, Edge::Cut(0)),
+                // The cross-cut, from the end the second trimming cut left.
+                (600, Edge::Cut(1)),
+            ]
+        );
+
+        let untrimmed = layout_for(
+            "sheet, 1200, 400\npart, Side, 700, 400, grain\npart, Rail, 350, 100, grain",
+        );
+        assert_eq!(
+            measurements(&untrimmed.sheets[0]),
+            [
+                // The Side is cross-cut off, measured from the sheet's end.
+                (700, Edge::Sheet),
+                // The Rail's section, from the end the first cut left.
+                (350, Edge::Cut(0)),
+                // The Rail is cut to width from the sheet's own long edge.
+                (100, Edge::Sheet),
+            ]
+        );
     }
 
     #[test]

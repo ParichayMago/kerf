@@ -36,8 +36,9 @@ browser to see the diagrams. To choose where the page goes, give a second
 file name.
 
 Print it from the browser to take to the garage. The summary comes out on the
-first page and every sheet after that fills a page of its own, turned
-sideways. Every page is headed with the job's name, which is the name of the
+first page. After that every sheet gets two pages, turned sideways: one
+filled by its drawing, then one with its cutting list. Every page is headed
+with the job's name, which is the name of the
 job file: `utility-room.txt` prints as "utility-room, sheet 2 of 4". If the pages come out upright, choose Landscape in the print dialog.
 
 ## The job file
@@ -92,6 +93,14 @@ job file: `utility-room.txt` prints as "utility-room, sheet 2 of 4". If the page
 - On a sheet that gets trimmed, cuts 1 and 2 are the trimming cuts: along the
   top edge of the drawing, then across its left end. The line under the
   drawing says how far in they are. Everything else lies inside them.
+- Each sheet has a cutting list with a line for every cut, numbered as on the
+  drawing. It gives the size to set and the edge of the piece to measure it
+  from: `Rip: 300 from the edge left by cut 3`, or
+  `Cross-cut: 720 from the sheet's left end`. A rip is measured from the top
+  edge of the piece, as the drawing shows it, and a cross-cut from its left
+  end. The wood between that edge and the blade comes out at the size given.
+  A trimming cut is the exception: its size is how far in from the factory
+  edge the clean edge ends up.
 - Dashed rectangles are offcuts, with their sizes.
 - Sheets you still have to buy are marked "(to buy)".
 - Parts that could not be fitted are listed in red at the top of the page.
